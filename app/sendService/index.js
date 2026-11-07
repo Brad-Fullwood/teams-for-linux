@@ -167,8 +167,8 @@ class SendService {
     if (!this.#rate.take(nowMs)) return { status: 429, error: 'send limit reached (10 an hour)' };
     try {
       if (request.tool === 'mail_create_draft') {
-        const { to, cc = [], subject, body } = request;
-        return await this.#senders.draft({ to, cc, subject, body, attachments: attachments.map(({ name, bytes }) => ({ name, bytes })) });
+        const { to, cc = [], subject, body, reply_to_message_id: replyTo } = request;
+        return await this.#senders.draft({ to, cc, subject, body, replyTo, attachments: attachments.map(({ name, bytes }) => ({ name, bytes })) });
       }
       return request.tool === 'teams_send_message' ? await this.#senders.teams(request) : await this.#senders.mail(request);
     } catch (error) {

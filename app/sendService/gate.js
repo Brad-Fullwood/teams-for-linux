@@ -10,6 +10,7 @@ const ATTACHMENT_ROOTS = [path.join(WORK_ASSISTANT, 'attachments'), path.join(WO
 const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 const MAX_ATTACHMENTS_TOTAL_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS = 10;
+const MAIL_ID = /^[A-Za-z0-9+/=_-]{16,512}$/;
 const MAX_AHEAD_SECONDS = 10 * 60;
 const SENDS_PER_HOUR = 10;
 const HOUR_MS = 60 * 60 * 1000;
@@ -20,13 +21,14 @@ const sha256Hex = (data) => createHash('sha256').update(data, typeof data === 's
  * The text the approval HMAC signs.
  * Sends: tool \n target \n sha256hex(body) \n expiry \n nonce.
  * mail_create_draft: tool \n sha256hex(to joined by \n) \n sha256hex(cc joined by \n) \n sha256hex(subject)
- * \n sha256hex(body) \n count of attachments \n sha256hex(bytes) of each attachment in request order
+ * \n "reply:" + reply_to_message_id (only when the request has one) \n sha256hex(body) \n count of attachments \n sha256hex(bytes) of each attachment in request order
  * (no lines when there are none) \n expiry \n nonce.
  */
-function approvalMessage({ tool, target, body, to, cc, subject, attachmentSha256s, expiry, nonce }) {
+function approvalMessage({ tool, target, body, to, cc, subject, attachmentSha256s, reply_to_message_id: replyTo, expiry, nonce }) {
   if (tool === 'mail_create_draft') {
     const hashes = attachmentSha256s ?? [];
-    return [tool, sha256Hex((to ?? []).join('\n')), sha256Hex((cc ?? []).join('\n')), sha256Hex(subject ?? ''), sha256Hex(body), String(hashes.length), ...hashes, String(expiry), nonce].join('\n');
+    const reply = replyTo === undefined ? [] : [`reply:${replyTo}`];
+    return [tool, sha256Hex((to ?? []).join('\n')), sha256Hex((cc ?? []).join('\n')), sha256Hex(subject ?? ''), ...reply, sha256Hex(body), String(hashes.length), ...hashes, String(expiry), nonce].join('\n');
   }
   return [tool, target, sha256Hex(body), String(expiry), nonce].join('\n');
 }
@@ -150,13 +152,14 @@ function checkShape(request, { attachmentRoots = ATTACHMENT_ROOTS } = {}) {
   return null;
 }
 
-function checkDraftShape({ to, cc, subject, body, attachment_path: oldPath, attachment_paths: attachmentPaths = [], expiry, nonce }, attachmentRoots) {
+function checkDraftShape({ to, cc, subject, body, reply_to_message_id: replyTo, attachment_path: oldPath, attachment_paths: attachmentPaths = [], expiry, nonce }, attachmentRoots) {
   if (oldPath !== undefined) return { status: 400, error: 'use attachment_paths' };
   if (!Array.isArray(to) || to.length === 0 || !to.every((v) => typeof v === 'string')) return { status: 400, error: 'draft needs to as a list of one or more addresses' };
   if (cc !== undefined && !(Array.isArray(cc) && cc.every((v) => typeof v === 'string'))) return { status: 400, error: 'cc must be a list of strings' };
   if ([...to, ...(cc ?? [])].some((v) => /[\r\n]/.test(v))) return { status: 400, error: 'invalid recipient' };
   if (typeof subject !== 'string' || !subject.trim()) return { status: 400, error: 'subject is empty' };
   if (typeof body !== 'string' || !body.trim()) return { status: 400, error: 'body is empty' };
+  if (replyTo !== undefined && !(typeof replyTo === 'string' && MAIL_ID.test(replyTo))) return { status: 400, error: 'reply_to_message_id is not a mail message id' };
   if (!Number.isInteger(expiry)) return { status: 400, error: 'expiry must be an integer' };
   if (typeof nonce !== 'string' || !/^[0-9a-f]{16}$/.test(nonce)) return { status: 400, error: 'nonce must be 16 hex characters' };
   if (!Array.isArray(attachmentPaths)) return { status: 400, error: 'attachment_paths must be a list' };

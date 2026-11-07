@@ -186,13 +186,14 @@ async function sendMailReply(deps, { target, body, to, cc }) {
 
 /**
  * Create a draft in the Drafts folder with cc and any number of file attachments. It does not send: it uses
- * only the Graph token, which carries Mail.ReadWrite and no Mail.Send, and calls only POST /me/messages and
+ * only the Graph token, which carries Mail.ReadWrite and no Mail.Send, and calls only POST /me/messages (or
+ * POST /me/messages/{replyTo}/createReply or createReplyAll, then PATCH of the draft) and
  * POST /me/messages/{id}/attachments (one per file, in order). The Outlook token, which can send, is not used.
  * @param {{graphApiClient: object}} deps
  * @param {{to: string[], cc?: string[], subject: string, body: string, attachments?: {name: string, bytes: Buffer}[]}} request
  * @returns {Promise<{status: number, id?: string, webLink?: string, error?: string}>}
  */
-async function createMailDraft(deps, { to, cc = [], subject, body, attachments = [] }) {
+async function createMailDraft(deps, { to, cc = [], subject, body, replyTo, attachments = [] }) {
   const overSize = attachments.findIndex((a) => a.bytes.length > MAX_DRAFT_ATTACHMENT_BYTES);
   if (overSize >= 0) return { status: 400, error: `attachment ${overSize + 1} is over 3 MB` };
   if (attachments.reduce((sum, a) => sum + a.bytes.length, 0) > MAX_DRAFT_TOTAL_BYTES) return { status: 400, error: 'attachments total over 10 MB' };
@@ -204,18 +205,39 @@ async function createMailDraft(deps, { to, cc = [], subject, body, attachments =
   const post = (url, payload) => fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   const recipient = ({ name, address }) => ({ emailAddress: name ? { name, address } : { address } });
 
+  const send = (url, method, payload) => fetch(url, { method, headers, body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  const toRecipients = parseRecipients(to).recipients.map(recipient);
+  const ccRecipients = parseRecipients(cc).recipients.map(recipient);
+
   let draft;
   try {
-    const response = await post(GRAPH_MESSAGES_URL, {
-      subject,
-      body: { contentType: 'HTML', content: textToHtml(body) },
-      toRecipients: parseRecipients(to).recipients.map(recipient),
-      ccRecipients: parseRecipients(cc).recipients.map(recipient),
-    });
-    const data = await readJson(response);
-    if (!response.ok) return upstreamError('Graph', response.status, data);
-    if (!data?.id) return { status: 502, error: 'Graph returned no draft id' };
-    draft = { id: data.id, webLink: data.webLink ?? null };
+    if (replyTo) {
+      // Standard route: createReply (createReplyAll when the draft has cc) makes the draft on the thread with the
+      // quoted history. Our text goes above it and the recipients are the ones on the draft.
+      const response = await post(`${GRAPH_MESSAGES_URL}/${encodeURIComponent(replyTo)}/${ccRecipients.length ? 'createReplyAll' : 'createReply'}`, {});
+      const data = await readJson(response);
+      if (!response.ok) return upstreamError('Graph', response.status, data);
+      if (!data?.id) return { status: 502, error: 'Graph returned no draft id' };
+      draft = { id: data.id, webLink: data.webLink ?? null };
+      const quoted = data.body?.content ?? '';
+      const html = textToHtml(body);
+      const content = /<body[^>]*>/i.test(quoted) ? quoted.replace(/<body[^>]*>/i, (tag) => `${tag}${html}`) : html + quoted;
+      const patch = await send(`${GRAPH_MESSAGES_URL}/${encodeURIComponent(draft.id)}`, 'PATCH', {
+        body: { contentType: 'HTML', content }, toRecipients, ccRecipients,
+      });
+      if (!patch.ok) return { status: 502, error: `draft ${draft.id} created from the reply but not filled: ${upstreamError('Graph', patch.status, await readJson(patch)).error}` };
+    } else {
+      const response = await post(GRAPH_MESSAGES_URL, {
+        subject,
+        body: { contentType: 'HTML', content: textToHtml(body) },
+        toRecipients,
+        ccRecipients,
+      });
+      const data = await readJson(response);
+      if (!response.ok) return upstreamError('Graph', response.status, data);
+      if (!data?.id) return { status: 502, error: 'Graph returned no draft id' };
+      draft = { id: data.id, webLink: data.webLink ?? null };
+    }
   } catch (error) {
     return networkError(error);
   }

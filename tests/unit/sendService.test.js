@@ -467,6 +467,43 @@ describe('mail_create_draft', () => {
 		}
 	});
 
+	it('replies on the thread: createReply, then PATCH with our text above the quote, no send', async () => {
+		const graphApiClient = { acquireToken: async () => ({ success: true, token: fakeJwt({ scp: 'Mail.Read Mail.ReadWrite' }) }), makeRequest: async () => assert.fail('makeRequest not used') };
+		const quote = '<html><body dir="ltr"><div>quoted</div></body></html>';
+		const stub = withFetch((url, init, n) => (n === 1 ? response(201, { id: 'AAMkREPLY=', webLink: 'https://outlook/r', body: { content: quote } }) : response(200, { id: 'AAMkREPLY=' })));
+		try {
+			const result = await createMailDraft({ graphApiClient }, { to: ['Sam <sam@example.com>'], subject: 'ignored', body: 'Hi\n\nBrad', replyTo: 'AAMkORIGINAL0001=' });
+			assert.deepStrictEqual(result, { status: 200, id: 'AAMkREPLY=', webLink: 'https://outlook/r' });
+			const [create, patch] = stub.calls;
+			assert.strictEqual(create.url, 'https://graph.microsoft.com/v1.0/me/messages/AAMkORIGINAL0001%3D/createReply');
+			assert.strictEqual(patch.url, 'https://graph.microsoft.com/v1.0/me/messages/AAMkREPLY%3D');
+			assert.strictEqual(patch.init.method, 'PATCH');
+			assert.strictEqual(patch.body.body.content, '<html><body dir="ltr"><p>Hi</p><p>Brad</p><div>quoted</div></body></html>');
+			assert.deepStrictEqual(patch.body.toRecipients, [{ emailAddress: { name: 'Sam', address: 'sam@example.com' } }]);
+			assert.strictEqual(stub.calls.length, 2);
+		} finally {
+			stub.restore();
+		}
+		const all = withFetch((url, init, n) => (n === 1 ? response(201, { id: 'D2', body: { content: 'q' } }) : response(200, {})));
+		try {
+			await createMailDraft({ graphApiClient }, { to: ['a@b.co'], cc: ['c@d.co'], subject: 's', body: 'x', replyTo: 'AAMkORIGINAL0001=' });
+			assert.ok(all.calls[0].url.endsWith('/createReplyAll'));
+		} finally {
+			all.restore();
+		}
+	});
+
+	it('signs and checks reply_to_message_id', () => {
+		const request = draft({ reply_to_message_id: 'AAMkORIGINAL0001=' });
+		const server = { attachmentSha256s: [sha256Hex(PDF)] };
+		assert.strictEqual(checkApproval(Buffer.from(KEY), request, new NonceStore(), NOW_S, server), null);
+		const other = { ...request, reply_to_message_id: 'AAMkORIGINAL0002=' };
+		assert.deepStrictEqual(checkApproval(Buffer.from(KEY), other, new NonceStore(), NOW_S, server), { status: 403, error: 'approval token does not match' });
+		const shape = (fields) => checkShape({ tool: 'mail_create_draft', to: ['a@b.co'], subject: 's', body: 'b', expiry: NOW_S, nonce: '00112233aabbccdd', ...fields }, { attachmentRoots: roots });
+		assert.strictEqual(shape({ reply_to_message_id: 'x y' }).error, 'reply_to_message_id is not a mail message id');
+		assert.strictEqual(shape({ reply_to_message_id: 'AAMkORIGINAL0001=' }), null);
+	});
+
 	it('creates a draft with no cc and no attachments in one Graph call', async () => {
 		const graphApiClient = { acquireToken: async () => ({ success: true, token: fakeJwt({ scp: 'Mail.ReadWrite' }) }) };
 		const stub = withFetch(() => response(201, { id: 'D0' }));
