@@ -71,6 +71,9 @@ const allowedChannels = new Set([
 
   // Scheduled-meeting-start toast detection for MQTT (#2587)
   'meeting-started',
+
+  // Live captions copied from the meeting window to a local file (liveCaptions.enabled)
+  'live-captions-line',
   
   // Authentication and forms
   'submitForm',

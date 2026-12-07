@@ -1,0 +1,68 @@
+{
+  "about": "Successive states of the v2 captions pane, built from the renderer structure in the Teams web bundle (hashed-assets/237082-*.js, cached 2026-12-01). Not captured from a live meeting. Each row is one caption: author is present only when Teams renders [data-tid=author], id stands for DOM node identity, event rows carry no closed-caption-text node.",
+  "steps": [
+    { "t": 0, "rows": [
+      { "kind": "event", "text": "Live captions are on" },
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon" }
+    ] },
+    { "t": 500, "rows": [
+      { "kind": "event", "text": "Live captions are on" },
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone" }
+    ] },
+    { "t": 1200, "rows": [
+      { "kind": "event", "text": "Live captions are on" },
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." }
+    ] },
+    { "t": 1500, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover" }
+    ] },
+    { "t": 2100, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." }
+    ] },
+    { "t": 2600, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at" }
+    ] },
+    { "t": 3000, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at" }
+    ] },
+    { "t": 3500, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at returns?" }
+    ] },
+    { "t": 6100, "rows": [
+      { "id": "a", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at returns?" }
+    ] },
+    { "t": 7000, "rows": [
+      { "id": "a2", "author": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training." },
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at returns?" },
+      { "id": "d", "author": "Brad Fullwood", "text": "Yes, returns" }
+    ] },
+    { "t": 7400, "rows": [
+      { "id": "b", "text": "Today we cover purchase orders." },
+      { "id": "c", "author": "Jane Customer", "text": "Can we also look at returns?" },
+      { "id": "d", "author": "Brad Fullwood", "text": "Yes, returns come after lunch" }
+    ] },
+    { "t": 8000, "rows": [] }
+  ],
+  "expected": [
+    { "t": 0, "speaker": "Brad Fullwood", "text": "Good afternoon", "final": false },
+    { "t": 0, "speaker": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training.", "final": false },
+    { "t": 1500, "speaker": "Brad Fullwood", "text": "Today we cover", "final": false },
+    { "t": 0, "speaker": "Brad Fullwood", "text": "Good afternoon everyone, welcome to the training.", "final": true },
+    { "t": 2600, "speaker": "Jane Customer", "text": "Can we also look at", "final": false },
+    { "t": 1500, "speaker": "Brad Fullwood", "text": "Today we cover purchase orders.", "final": true },
+    { "t": 2600, "speaker": "Jane Customer", "text": "Can we also look at returns?", "final": true },
+    { "t": 7000, "speaker": "Brad Fullwood", "text": "Yes, returns", "final": false },
+    { "t": 7000, "speaker": "Brad Fullwood", "text": "Yes, returns come after lunch", "final": true }
+  ]
+}

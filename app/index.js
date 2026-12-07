@@ -17,6 +17,7 @@ const HomeAssistantDiscovery = require("./mqtt/homeAssistantDiscovery");
 const GraphApiClient = require("./graphApi");
 const { registerGraphApiHandlers } = require("./graphApi/ipcHandlers");
 const { McpService } = require("./mcp");
+const { LiveCaptionsWriter } = require("./liveCaptions");
 const { SendService } = require("./sendService");
 const ChatServiceClient = require("./chatService");
 const { TranscriptClient } = require("./chatService/transcripts");
@@ -149,6 +150,7 @@ let haDiscovery = null;
 let graphApiClient = null;
 let mcpService = null;
 let sendService = null;
+let liveCaptionsWriter = null;
 let chatServiceClient = null;
 let teamsStateService = null;
 let teamsControlService = null;
@@ -263,6 +265,7 @@ if (gotTheLock) {
     if (sendService) {
       await sendService.shutdown();
     }
+    liveCaptionsWriter?.close();
   });
   app.on("certificate-error", handleCertificateError);
   app.on("browser-window-focus", handleGlobalShortcutDisabled);
@@ -672,6 +675,17 @@ function initializeGraphApiClient() {
   }
 }
 
+function initializeLiveCaptions() {
+  if (config.liveCaptions?.enabled !== true) return;
+  try {
+    liveCaptionsWriter = new LiveCaptionsWriter(config);
+    liveCaptionsWriter.initialize(ipcMain);
+  } catch (error) {
+    console.error("[LIVE_CAPTIONS] Failed to open the captions file", { message: error.message });
+    liveCaptionsWriter = null;
+  }
+}
+
 function initializeMcpService() {
   if (!config.mcp?.enabled) return;
 
@@ -831,6 +845,7 @@ async function handleAppReady() {
     initializeGraphApiClient();
     registerGraphApiHandlers(ipcMain, graphApiClient);
     initializeMcpService();
+    initializeLiveCaptions();
     if (teamsControlService && config.multiAccount?.enabled) {
       profilesManager.on("switch", () => setImmediate(() => teamsControlService.refreshState()));
     }

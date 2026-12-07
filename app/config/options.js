@@ -1056,6 +1056,26 @@ module.exports = {
         },
         applyMode: "restart",
       },
+      liveCaptions: {
+        default: {
+          enabled: false,
+          outputPath: "",
+        },
+        describe:
+          "Copy the live captions shown in the meeting window to a local JSON lines file while a meeting runs, one line per caption: {at, speaker, text, final}. Reads only what Teams already shows you after you turn on captions yourself (More > Captions). It does not turn captions on, start transcription or record. Off by default.",
+        type: "object",
+        fields: {
+          "enabled": {
+            type: "boolean",
+            describe: "Write the live captions file.",
+          },
+          "outputPath": {
+            type: "string",
+            describe: "File to append caption lines to. Empty means $XDG_RUNTIME_DIR/teams-for-linux/live-captions.jsonl (the system temp folder when XDG_RUNTIME_DIR is not set). The file is created with mode 0600.",
+          },
+        },
+        applyMode: "restart",
+      },
       auth: {
         default: {
           intune: {
