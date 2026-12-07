@@ -55,6 +55,7 @@ function pageScript(steps) {
 			const author = parts.authorSlot.querySelector('[data-tid="author"]');
 			if (row.author && !author) {
 				parts.authorSlot.innerHTML = `<span data-tid="author">${row.author}</span>`;
+				if (row.authorAfter) parts.el.appendChild(parts.authorSlot);
 			} else if (!row.author && author) {
 				author.remove();
 			}

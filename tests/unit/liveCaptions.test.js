@@ -13,34 +13,71 @@ const fixture = require('../fixtures/live-captions-sequence.json');
 
 const T0 = Date.parse('2026-12-07T13:30:00.000Z');
 
-// Minimal stand-ins for the elements readCaptionItems touches. One object per
-// fixture id, so node identity survives between steps as it does in the DOM.
-function fakeElement(tid, text) {
-	return { textContent: text, getAttribute: (name) => (name === 'data-tid' ? tid : null) };
+// A small element tree with just what readCaptionItems touches:
+// querySelectorAll / querySelector on [data-tid="..."], parentElement and
+// textContent. One node per fixture id, so node identity survives between
+// steps as it does in the DOM.
+class FakeElement {
+	constructor(tid = null, text = '') {
+		this.tid = tid;
+		this.textContent = text;
+		this.children = [];
+		this.parentElement = null;
+	}
+	getAttribute(name) {
+		return name === 'data-tid' ? this.tid : null;
+	}
+	setChildren(children) {
+		this.children = children;
+		children.forEach((child) => { child.parentElement = this; });
+	}
+	querySelectorAll(selector) {
+		const tid = /data-tid="([^"]+)"/.exec(selector)[1];
+		const found = [];
+		const walk = (el) => el.children.forEach((child) => {
+			if (child.tid === tid) found.push(child);
+			walk(child);
+		});
+		walk(this);
+		return found;
+	}
+	querySelector(selector) {
+		return this.querySelectorAll(selector)[0] || null;
+	}
 }
 
 function makePane() {
 	const nodes = new Map();
 	const node = (key, tid) => {
-		if (!nodes.has(key)) nodes.set(key, fakeElement(tid, ''));
+		if (!nodes.has(key)) nodes.set(key, new FakeElement(tid));
 		return nodes.get(key);
 	};
+	const wrapper = new FakeElement('closed-caption-v2-window-wrapper');
+	const list = new FakeElement('closed-caption-v2-virtual-list-content');
+	wrapper.setChildren([list]);
 	return {
 		render(rows) {
-			const matched = [];
-			for (const row of rows) {
-				// Event rows hold neither an author nor a closed-caption-text node.
-				if (row.kind === 'event') continue;
+			list.setChildren(rows.map((row, i) => {
+				if (row.kind === 'event') {
+					const ev = node(`event${i}`, 'closed-captions-v2-event-message');
+					ev.setChildren([new FakeElement(null, row.text)]);
+					return ev;
+				}
+				const message = node(`${row.id}:message`, null);
+				const body = node(`${row.id}:body`, null);
+				const text = node(`${row.id}:text`, 'closed-caption-text');
+				text.textContent = row.text;
+				body.setChildren([text]);
+				const slots = [body];
 				if (row.author) {
 					const author = node(`${row.id}:author`, 'author');
 					author.textContent = row.author;
-					matched.push(author);
+					if (row.authorAfter) slots.push(author); else slots.unshift(author);
 				}
-				const text = node(`${row.id}:text`, 'closed-caption-text');
-				text.textContent = row.text;
-				matched.push(text);
-			}
-			return { querySelectorAll: () => matched };
+				message.setChildren(slots);
+				return message;
+			}));
+			return wrapper;
 		},
 	};
 }
@@ -74,8 +111,30 @@ describe('live captions core', () => {
 		assert.strictEqual(line.speaker, 'Brad Fullwood');
 	});
 
+	it('takes the author from the same message when it follows the text', () => {
+		const pane = makePane().render([
+			{ id: 'x', author: 'Jane Customer', authorAfter: true, text: 'first' },
+			{ id: 'y', author: 'Brad Fullwood', authorAfter: true, text: 'second' },
+		]);
+		assert.deepStrictEqual(readCaptionItems(pane).map((i) => i.speaker), ['Jane Customer', 'Brad Fullwood']);
+	});
+
+	it('writes a second final with the same at when Teams revises a final caption', () => {
+		const lines = [];
+		const tracker = new CaptionTracker({ emit: (line) => lines.push(line) });
+		const pane = makePane();
+		const step = (t, rows) => tracker.update(readCaptionItems(pane.render(rows)), T0 + t);
+		step(0, [{ id: 'a', author: 'Jane Customer', text: 'their' }]);
+		step(3000, [{ id: 'a', author: 'Jane Customer', text: 'their' }]);
+		step(3500, [{ id: 'a', author: 'Jane Customer', text: 'there' }]);
+		step(7000, [{ id: 'a', author: 'Jane Customer', text: 'there' }]);
+		const finals = lines.filter((l) => l.final);
+		assert.deepStrictEqual(finals.map((l) => l.text), ['their', 'there']);
+		assert.strictEqual(finals[0].at, finals[1].at);
+	});
+
 	it('collapses whitespace inside caption text', () => {
-		const pane = { querySelectorAll: () => [fakeElement('author', ' Jane\n Customer '), fakeElement('closed-caption-text', 'a\n  b ')] };
+		const pane = makePane().render([{ id: 'x', author: ' Jane\n Customer ', text: 'a\n  b ' }]);
 		assert.deepStrictEqual(
 			readCaptionItems(pane).map(({ speaker, text }) => ({ speaker, text })),
 			[{ speaker: 'Jane Customer', text: 'a b' }],

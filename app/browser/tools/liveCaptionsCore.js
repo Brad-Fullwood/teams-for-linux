@@ -22,7 +22,25 @@
  */
 
 const WRAPPER_SELECTOR = '[data-tid="closed-caption-v2-window-wrapper"]';
-const ITEM_SELECTOR = '[data-tid="author"], [data-tid="closed-caption-text"]';
+const TEXT_SELECTOR = '[data-tid="closed-caption-text"]';
+const AUTHOR_SELECTOR = '[data-tid="author"]';
+
+function clean(value) {
+	return (value || '').replace(/\s+/g, ' ').trim();
+}
+
+// The outermost ancestor of a caption text node that holds no other caption,
+// that is the caption's own message element. The author is looked up inside
+// it, so the order of the author and body slots does not matter.
+function captionRoot(textEl, wrapper) {
+	let root = textEl;
+	let parent = root.parentElement;
+	while (parent && parent !== wrapper && parent.querySelectorAll(TEXT_SELECTOR).length === 1) {
+		root = parent;
+		parent = parent.parentElement;
+	}
+	return root;
+}
 
 /**
  * Reads the captions pane in document order. Returns
@@ -30,19 +48,10 @@ const ITEM_SELECTOR = '[data-tid="author"], [data-tid="closed-caption-text"]';
  * out (same speaker as the caption before).
  */
 function readCaptionItems(wrapper) {
-	const items = [];
-	let pendingAuthor = null;
-	for (const el of wrapper.querySelectorAll(ITEM_SELECTOR)) {
-		const tid = el.getAttribute('data-tid');
-		const value = (el.textContent || '').replace(/\s+/g, ' ').trim();
-		if (tid === 'author') {
-			pendingAuthor = value || null;
-		} else {
-			items.push({ node: el, speaker: pendingAuthor, text: value });
-			pendingAuthor = null;
-		}
-	}
-	return items;
+	return [...wrapper.querySelectorAll(TEXT_SELECTOR)].map((el) => {
+		const author = captionRoot(el, wrapper).querySelector(AUTHOR_SELECTOR);
+		return { node: el, speaker: clean(author?.textContent) || null, text: clean(el.textContent) };
+	});
 }
 
 class CaptionTracker {
@@ -152,4 +161,4 @@ class CaptionTracker {
 	}
 }
 
-module.exports = { CaptionTracker, readCaptionItems, WRAPPER_SELECTOR, ITEM_SELECTOR };
+module.exports = { CaptionTracker, readCaptionItems, WRAPPER_SELECTOR, TEXT_SELECTOR };

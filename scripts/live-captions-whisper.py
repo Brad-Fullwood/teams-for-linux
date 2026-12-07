@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ import wave
 import numpy as np
 
 RATE = 16000
-NOISE = re.compile(r"^\s*[\[(][^\])]*[\])]\s*$")  # [BLANK_AUDIO], (music) and similar
+NOISE = re.compile(r"^(\s*[\[(][^\])]*[\])]\s*)+$")  # only tags such as [BLANK_AUDIO] or (static) (static)
 
 
 def default_out():
@@ -79,7 +80,12 @@ def file_chunks(path, speaker, chunk_s):
         yield start + dt.timedelta(seconds=i / RATE), speaker, samples[i:i + step]
 
 
+def stop(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mic", help="PipeWire source for the microphone")
     ap.add_argument("--monitor", help="PipeWire monitor source of the sink Teams plays to")
@@ -105,6 +111,15 @@ def main():
             threading.Thread(target=capture, args=(source, speaker, args.chunk, q), daemon=True).start()
         chunks = iter(q.get, None)
 
+    try:
+        run(chunks, args, fd)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        os.close(fd)
+
+
+def run(chunks, args, fd):
     for started, speaker, samples in chunks:
         if len(samples) == 0 or np.sqrt(np.mean(samples.astype(np.float64) ** 2)) < args.silence:
             continue
@@ -113,7 +128,6 @@ def main():
             line = {"at": started.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                     "speaker": speaker, "text": text, "final": True}
             os.write(fd, (json.dumps(line) + "\n").encode())
-    os.close(fd)
 
 
 if __name__ == "__main__":
