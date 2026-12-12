@@ -1,0 +1,272 @@
+/**
+ * Desk control: a local channel that lets the presenting desk run a meeting
+ * without the Teams window (deskControl.enabled, off by default).
+ *
+ * Commands (socketServer.js has the wire format):
+ *   state                      {in_call, muted, camera, sharing, participants}
+ *   join <meeting url|event id> opens the meeting and presses Join now
+ *   share on|off               starts the screen share through getDisplayMedia,
+ *                              so the xdg portal picker answers, or stops it
+ *   mute on|off, camera on|off
+ *   leave
+ * It sends no chat or mail and is separate from the read-only MCP.
+ *
+ * State comes from two places. TeamsStateService (app/control) gives mute,
+ * camera and sharing from the WebRTC senders and the share IPC. The browser
+ * tool (app/browser/tools/deskControl.js) sends the stage tiles and whether
+ * the toolbar shows a leave button.
+ *
+ * Actions click the toolbar buttons with executeJavaScript(code, true). The
+ * standard route, TeamsControlService's keyboard shortcuts
+ * (Ctrl+Shift+M, O, H through webContents.sendInputEvent), was checked and not
+ * used: input events go to the focused page and the desk keeps the Teams
+ * window hidden or on another screen, and Teams has no shortcut that starts a
+ * screen share without its tray. The true flag gives each click a user
+ * gesture, which getDisplayMedia needs. Selectors live in
+ * app/browser/tools/deskControlCore.js.
+ */
+
+const os = require('node:os');
+const path = require('node:path');
+const { clickScript, presentScript } = require('../browser/tools/deskControlCore');
+const { startDeskSocketServer } = require('./socketServer');
+
+const LOG_PREFIX = '[DESK_CONTROL]';
+const ON_OFF = new Set(['on', 'off']);
+const MAX_NAME = 200;
+const MAX_PARTICIPANTS = 100;
+const TIMEOUTS = {
+  toggle: 4000,
+  tray: 5000,
+  shareStart: 20000,
+  shareStop: 5000,
+  leave: 10000,
+  prejoin: 60000,
+  joined: 30000,
+};
+const POLL_MS = 250;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function resolveSocketPath(config, env = process.env) {
+  const configured = config.deskControl?.socketPath;
+  if (configured) return configured;
+  return path.join(env.XDG_RUNTIME_DIR || os.tmpdir(), 'teams-for-linux', 'desk-control.sock');
+}
+
+function sanitiseSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.in_call !== 'boolean') return null;
+  const list = Array.isArray(snapshot.participants) ? snapshot.participants.slice(0, MAX_PARTICIPANTS) : [];
+  const participants = list
+    .filter((p) => p && typeof p.name === 'string' && p.name.trim())
+    .map((p) => ({ name: p.name.slice(0, MAX_NAME), video: p.video === true, speaking: p.speaking === true, hand: p.hand === true }));
+  return { in_call: snapshot.in_call, participants };
+}
+
+class DeskControlService {
+  #config;
+  #getWebContents;
+  #stateService;
+  #graphApiClient;
+  #ipcMain;
+  #snapshot = { in_call: false, participants: [] };
+  #socket = null;
+  #queue = Promise.resolve();
+  #onSnapshot = null;
+  #timeouts;
+  #pollMs;
+
+  /**
+   * @param {object} config - app configuration
+   * @param {object} deps
+   * @param {() => Electron.WebContents|null} deps.getWebContents - the Teams page that holds the call
+   * @param {{ getState: () => object }} deps.stateService - TeamsStateService
+   * @param {{ makeRequest: Function }|null} deps.graphApiClient - for calendar event ids
+   * @param {Electron.IpcMain} deps.ipcMain
+   */
+  constructor(config, { getWebContents, stateService, graphApiClient = null, ipcMain, timeouts = TIMEOUTS, pollMs = POLL_MS }) {
+    this.#config = config;
+    this.#getWebContents = getWebContents;
+    this.#stateService = stateService;
+    this.#graphApiClient = graphApiClient;
+    this.#ipcMain = ipcMain;
+    this.#timeouts = { ...TIMEOUTS, ...timeouts };
+    this.#pollMs = pollMs;
+  }
+
+  get socketPath() {
+    return resolveSocketPath(this.#config);
+  }
+
+  async start() {
+    this.#onSnapshot = (event, snapshot) => {
+      const active = this.#getWebContents();
+      if (active && event?.sender && event.sender !== active) return;
+      const clean = sanitiseSnapshot(snapshot);
+      if (clean) this.#snapshot = clean;
+    };
+    this.#ipcMain.on('desk-control-snapshot', this.#onSnapshot);
+    this.#socket = await startDeskSocketServer({
+      socketPath: this.socketPath,
+      handle: (cmd, arg) => this.handle(cmd, arg),
+    });
+    console.info(`${LOG_PREFIX} Listening`, { socket: path.basename(this.socketPath) });
+  }
+
+  async stop() {
+    if (this.#onSnapshot) this.#ipcMain.removeListener('desk-control-snapshot', this.#onSnapshot);
+    this.#onSnapshot = null;
+    await this.#socket?.close();
+    this.#socket = null;
+  }
+
+  /** One command at a time, so two desk keys cannot interleave clicks. */
+  handle(cmd, arg = '') {
+    const run = this.#queue.then(() => this.#dispatch(cmd, String(arg).trim()));
+    this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  async #dispatch(cmd, arg) {
+    switch (cmd) {
+      case 'state':
+        return { ok: true, ...this.state() };
+      case 'mute':
+        return this.#toggle(arg, 'muted', 'micButton');
+      case 'camera':
+        return this.#toggle(arg, 'camera', 'cameraButton');
+      case 'share':
+        return this.#share(arg);
+      case 'leave':
+        return this.#leave();
+      case 'join':
+        return this.#join(arg);
+      default:
+        return { ok: false, error: `unknown command: ${cmd}` };
+    }
+  }
+
+  state() {
+    const observed = this.#stateService?.getState() ?? {};
+    const inCall = this.#snapshot.in_call || observed.inCall === true;
+    const mic = observed.microphoneControlState;
+    return {
+      in_call: inCall,
+      muted: inCall && (mic === 'muted' || mic === 'unmuted') ? mic === 'muted' : null,
+      camera: inCall ? observed.cameraEnabled === true : false,
+      sharing: inCall ? observed.screenSharing === true : false,
+      participants: inCall ? this.#snapshot.participants : [],
+    };
+  }
+
+  async #run(code) {
+    const contents = this.#getWebContents();
+    if (!contents || contents.isDestroyed?.()) throw new Error('Teams window is not available');
+    return contents.executeJavaScript(code, true);
+  }
+
+  async #waitFor(check, timeoutMs) {
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      if (await check()) return true;
+      if (Date.now() >= end) return false;
+      await sleep(this.#pollMs);
+    }
+  }
+
+  async #click(key) {
+    return this.#run(clickScript(key));
+  }
+
+  async #toggle(arg, field, key) {
+    if (!ON_OFF.has(arg)) return { ok: false, error: 'argument must be on or off' };
+    const before = this.state();
+    if (!before.in_call) return { ok: false, error: 'not in a call' };
+    if (before[field] === null) return { ok: false, error: `${field} state is unknown` };
+    const wanted = arg === 'on';
+    if (before[field] === wanted) return { ok: true, changed: false, [field]: wanted };
+    if (!(await this.#click(key))) return { ok: false, error: `${key} not found` };
+    const done = await this.#waitFor(() => this.state()[field] === wanted, this.#timeouts.toggle);
+    return done ? { ok: true, changed: true, [field]: wanted } : { ok: false, error: `${field} did not change` };
+  }
+
+  async #share(arg) {
+    if (!ON_OFF.has(arg)) return { ok: false, error: 'argument must be on or off' };
+    const before = this.state();
+    if (!before.in_call) return { ok: false, error: 'not in a call' };
+    const wanted = arg === 'on';
+    if (before.sharing === wanted) return { ok: true, changed: false, sharing: wanted };
+
+    if (wanted) {
+      if (!(await this.#click('shareButton'))) return { ok: false, error: 'shareButton not found' };
+      const tray = await this.#waitFor(() => this.#run(presentScript('shareScreenItem')), this.#timeouts.tray);
+      if (!tray || !(await this.#click('shareScreenItem'))) return { ok: false, error: 'share tray screen item not found' };
+      const started = await this.#waitFor(() => this.state().sharing, this.#timeouts.shareStart);
+      return started ? { ok: true, changed: true, sharing: true } : { ok: false, error: 'share did not start' };
+    }
+
+    const clicked = (await this.#click('stopShareButton')) || (await this.#click('shareButton'));
+    if (!clicked) return { ok: false, error: 'stop sharing button not found' };
+    const stopped = await this.#waitFor(() => !this.state().sharing, this.#timeouts.shareStop);
+    return stopped ? { ok: true, changed: true, sharing: false } : { ok: false, error: 'share did not stop' };
+  }
+
+  async #leave() {
+    if (!this.state().in_call) return { ok: true, changed: false, in_call: false };
+    if (!(await this.#click('leaveButton'))) return { ok: false, error: 'leaveButton not found' };
+    const left = await this.#waitFor(() => !this.state().in_call, this.#timeouts.leave);
+    return left ? { ok: true, changed: true, in_call: false } : { ok: false, error: 'still in the call' };
+  }
+
+  #isMeetingUrl(url) {
+    const pattern = this.#config.meetupJoinRegEx;
+    if (!pattern) return false;
+    try {
+      return new RegExp(pattern).test(url);
+    } catch {
+      return false;
+    }
+  }
+
+  async resolveJoinUrl(arg) {
+    if (!arg) throw new Error('join needs a meeting URL or a calendar event id');
+    if (/^https:\/\//i.test(arg)) {
+      if (!this.#isMeetingUrl(arg)) throw new Error('not a Teams meeting URL');
+      return arg;
+    }
+    if (!this.#graphApiClient) throw new Error('Graph API is not available to look up the event');
+    const result = await this.#graphApiClient.makeRequest(`/me/events/${encodeURIComponent(arg)}?$select=onlineMeeting`);
+    const url = result?.success ? result.data?.onlineMeeting?.joinUrl : null;
+    if (!url) throw new Error('event not found or it has no Teams meeting');
+    if (!this.#isMeetingUrl(url)) throw new Error('event join link is not a Teams meeting URL');
+    return url;
+  }
+
+  async #join(arg) {
+    if (this.state().in_call) return { ok: false, error: 'already in a call' };
+    const url = await this.resolveJoinUrl(arg);
+    const contents = this.#getWebContents();
+    if (!contents || contents.isDestroyed?.()) throw new Error('Teams window is not available');
+    // Same in-app navigation as Menus.joinMeetingWithUrl, without showing or
+    // focusing the window and without an error dialog: the desk reports errors.
+    const parsed = new URL(url);
+    let target = parsed.href;
+    try {
+      const current = new URL(contents.getURL());
+      if (current.protocol === 'https:' && /(^|\.)teams\.(microsoft|cloud\.microsoft|live)\.com$|(^|\.)teams\.cloud\.microsoft$/.test(current.hostname)) {
+        target = current.origin + parsed.pathname + parsed.search + parsed.hash;
+      }
+    } catch {
+      // Not on a Teams page: navigate to the link as it is.
+    }
+    await contents.executeJavaScript(`window.location.assign(${JSON.stringify(target)});`, true);
+    console.info(`${LOG_PREFIX} Opening meeting`);
+
+    const prejoin = await this.#waitFor(() => this.#run(presentScript('prejoinJoinButton')).catch(() => false), this.#timeouts.prejoin);
+    if (!prejoin || !(await this.#click('prejoinJoinButton'))) return { ok: false, error: 'Join now button not found' };
+    const joined = await this.#waitFor(() => this.state().in_call, this.#timeouts.joined);
+    return joined ? { ok: true, changed: true, in_call: true } : { ok: false, error: 'Join now pressed, call not connected' };
+  }
+}
+
+module.exports = { DeskControlService, resolveSocketPath, sanitiseSnapshot };
