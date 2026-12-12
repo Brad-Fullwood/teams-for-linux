@@ -542,48 +542,34 @@ function registerTeamsTools(server, chat, graph, transcripts) {
 
   server.registerTool('teams_search_messages', {
     title: 'Search Teams messages',
-    description: 'Case-insensitive text search over messages in the most recently active conversations (a bounded client-side scan, not a server index). Use for "what did X say about Y".',
+    description: 'Case-insensitive text search over messages in the most recently active conversations (a bounded client-side scan, not a server index). Use for "what did X say about Y". A scan stops after budgetSeconds and returns the hits so far with a "resume" value; pass it back with the same query to continue where it stopped.',
     inputSchema: {
-      query: z.string().min(2),
-      sinceDays: z.number().int().min(1).max(730).default(14).describe('How far back to look; long windows page through history (about 0.7 s per 200 messages)'),
-      chatLimit: z.number().int().min(1).max(100).default(15).describe('How many recently active conversations to scan'),
+      query: z.string().min(2).describe('Text to find. Separate alternatives with " OR " to match any of them in one pass'),
+      sinceDays: z.number().int().min(1).max(1100).default(14).describe('How far back to look; long windows page through history (about 0.7 s per 200 messages)'),
+      chatLimit: z.number().int().min(1).max(MAX_SEARCH_CHATS).default(15).describe('How many recently active conversations to scan'),
       kinds: kindsSchema,
       from: z.string().optional().describe('Only messages whose author name contains this'),
       maxHits: z.number().int().min(1).max(200).default(40),
+      budgetSeconds: z.number().int().min(5).max(110).default(45).describe('Stop scanning after this long and return a resume value'),
+      resume: z.string().optional().describe('The "resume" value from a previous call with the same query'),
     },
-  }, async ({ query, sinceDays, chatLimit, kinds, from, maxHits }) => {
-    const list = await chat.getConversations(Math.max(chatLimit * 3, 100));
+  }, async ({ query, sinceDays, chatLimit, kinds, from, maxHits, budgetSeconds, resume }, extra) => {
+    const position = decodeResume(resume);
+    const list = await chat.getConversations(Math.min(Math.max(chatLimit * 3, 100), MAX_SEARCH_CHATS));
     if (!list.success) return toolResult(list, () => '');
     await resolvePartnerNames(list.data?.conversations ?? [], graph, 0);
 
-    const needle = query.toLowerCase();
-    const author = from?.toLowerCase();
+    const conversations = selectConversations(list.data?.conversations ?? [], { kinds, unreadOnly: false }).slice(0, chatLimit);
     const since = Date.now() - sinceDays * 86_400_000;
-    const hits = [];
-    let scanned = 0;
-
-    for (const conversation of selectConversations(list.data?.conversations ?? [], { kinds, unreadOnly: false }).slice(0, chatLimit)) {
-      if (new Date(conversation.lastMessage?.composetime ?? 0).getTime() < since) continue;
-      // Page backwards through the conversation until the window is exhausted.
-      let cursor;
-      for (let page = 0; page < 40; page++) {
-        const messages = await chat.getMessages(conversation.id, { pageSize: 200, startTime: since, cursor });
-        if (!messages.success) break;
-        const batch = messages.data?.messages ?? [];
-        scanned += batch.length;
-        for (const m of batch) {
-          if (!isContentMessage(m)) continue;
-          const text = messageText(m);
-          const files = attachmentNames(m).join(' ');
-          if (!text.toLowerCase().includes(needle) && !files.toLowerCase().includes(needle)) continue;
-          if (author && !messageAuthor(m).toLowerCase().includes(author)) continue;
-          hits.push({ conversation, m, text, files });
-        }
-        const oldest = batch.length ? new Date(batch[batch.length - 1].composetime).getTime() : 0;
-        cursor = messages.data?._metadata?.backwardLink;
-        if (!cursor || batch.length === 0 || oldest < since) break;
-      }
-    }
+    const scan = await scanConversations(chat, conversations, {
+      needles: query.split(/\s+OR\s+/).map((term) => term.trim().toLowerCase()).filter(Boolean),
+      author: from?.toLowerCase(),
+      since,
+      deadline: Date.now() + budgetSeconds * 1000,
+      signal: extra?.signal,
+      start: position,
+    });
+    const { hits, scanned } = scan;
 
     hits.sort((a, b) => new Date(b.m.composetime) - new Date(a.m.composetime));
     return toolResult({ success: true, data: hits }, (all) => {
@@ -593,15 +579,84 @@ function registerTeamsTools(server, chat, graph, transcripts) {
         `  ${truncate(text.replaceAll(/\s+/g, ' '), 600)}`,
         files ? `  attachments: ${files}` : null,
       ].filter(Boolean).join('\n'));
-      lines.push(`(${all.length} hit(s) in ${scanned} messages scanned over ${sinceDays} days; showing ${Math.min(all.length, maxHits)})`);
+      const where = `${scan.chatsDone} of ${conversations.length} conversations`;
+      lines.push(`(${all.length} hit(s) in ${scanned} messages scanned over ${sinceDays} days, ${where}; showing ${Math.min(all.length, maxHits)})`);
+      if (scan.next) lines.push(`Stopped after ${budgetSeconds} s. resume: ${encodeResume(scan.next)}`);
       return lines.join('\n');
     });
   });
 }
 
+const MAX_SEARCH_CHATS = 500;
+
+function encodeResume(position) {
+  return Buffer.from(JSON.stringify(position)).toString('base64url');
+}
+
+function decodeResume(value) {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+    return Number.isInteger(parsed?.index) ? { index: parsed.index, chatId: parsed.chatId, cursor: parsed.cursor } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Page backwards through each conversation's messages from `since` until now, collecting text matches.
+ * Stops at `deadline` or when `signal` aborts (the MCP client cancelled or timed out), so an abandoned
+ * search does not keep holding the chat service's request queue. `next` is where to continue.
+ */
+async function scanConversations(chat, conversations, { needles, author, since, deadline, signal, start }) {
+  const hits = [];
+  let scanned = 0;
+  let index = 0;
+  let cursor;
+  if (start && start.index < conversations.length && conversations[start.index]?.id === start.chatId) {
+    index = start.index;
+    cursor = start.cursor;
+  } else if (start) {
+    // The conversation order changed since the first call: fall back to the chat id.
+    const found = conversations.findIndex((c) => c.id === start.chatId);
+    index = Math.max(found, 0);
+    cursor = found >= 0 ? start.cursor : undefined;
+  }
+
+  const stopped = () => signal?.aborted || Date.now() >= deadline;
+
+  for (; index < conversations.length; index++, cursor = undefined) {
+    const conversation = conversations[index];
+    if (new Date(conversation.lastMessage?.composetime ?? 0).getTime() < since) continue;
+    for (let page = 0; page < 200; page++) {
+      if (stopped()) {
+        return { hits, scanned, chatsDone: index, next: signal?.aborted ? null : { index, chatId: conversation.id, cursor } };
+      }
+      const messages = await chat.getMessages(conversation.id, { pageSize: 200, startTime: since, cursor });
+      if (!messages.success) break;
+      const batch = messages.data?.messages ?? [];
+      scanned += batch.length;
+      for (const m of batch) {
+        if (!isContentMessage(m)) continue;
+        const text = messageText(m);
+        const files = attachmentNames(m).join(' ');
+        const haystack = `${text}\n${files}`.toLowerCase();
+        if (!needles.some((n) => haystack.includes(n))) continue;
+        if (author && !messageAuthor(m).toLowerCase().includes(author)) continue;
+        hits.push({ conversation, m, text, files });
+      }
+      const oldest = batch.length ? new Date(batch[batch.length - 1].composetime).getTime() : 0;
+      cursor = messages.data?._metadata?.backwardLink;
+      if (!cursor || batch.length === 0 || oldest < since) break;
+    }
+  }
+  return { hits, scanned, chatsDone: conversations.length, next: null };
+}
+
+
 module.exports = {
   registerTeamsTools, chatLabel, kindOf, isUnread, isContentMessage, messageAuthor, messageText, renderChatMessage,
   selectConversations, resolvePartnerNames, rememberAuthor, isoDaysAgo,
   parseEmotions, resolveReactionNames, reactionsLine, cardText, extractCardText, extractQuote, quoteLine,
-  threadRootId, shortId, isChannelConversationId,
+  threadRootId, shortId, isChannelConversationId, scanConversations, encodeResume, decodeResume,
 };

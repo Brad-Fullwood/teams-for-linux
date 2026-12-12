@@ -50,7 +50,7 @@ claude mcp add --transport http --scope user teams http://127.0.0.1:3040/mcp --h
 | `teams_list_channels` | Every team with all its channels, followed or not, with unread markers |
 | `teams_get_meeting_transcript` | Transcript of a recorded meeting, from the recording's SharePoint media transcript |
 | `teams_get_chat_messages` | Messages in one conversation (chat, meeting chat or channel); returns an `older:` cursor for history. Shows reactions, quoted-reply context, adaptive/rich card text and, in channels, thread linkage — see below |
-| `teams_search_messages` | Text search across recent conversations (client-side scan) |
+| `teams_search_messages` | Text search across recent conversations (client-side scan, time-boxed, resumable) |
 | `mail_list_messages` | Messages in a folder with unread/flagged/sender/subject/age filters |
 | `mail_get_message` | One message with plain-text body |
 | `mail_search` | KQL search across all folders; `cursor` pages via `@odata.nextLink`, `receivedAfter`/`receivedBefore` filter the page client-side |
