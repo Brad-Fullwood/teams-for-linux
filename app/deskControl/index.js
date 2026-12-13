@@ -27,6 +27,7 @@
  */
 
 const os = require('node:os');
+const { isTeamsHost } = require('../helpers/teamsHosts');
 const path = require('node:path');
 const { clickScript, presentScript } = require('../browser/tools/deskControlCore');
 const { startDeskSocketServer } = require('./socketServer');
@@ -60,7 +61,14 @@ function sanitiseSnapshot(snapshot) {
   const participants = list
     .filter((p) => p && typeof p.name === 'string' && p.name.trim())
     .map((p) => ({ name: p.name.slice(0, MAX_NAME), video: p.video === true, speaking: p.speaking === true, hand: p.hand === true }));
-  return { in_call: snapshot.in_call, participants };
+  const flag = (value) => (typeof value === 'boolean' ? value : null);
+  return {
+    in_call: snapshot.in_call,
+    muted: flag(snapshot.muted),
+    camera: flag(snapshot.camera),
+    sharing: flag(snapshot.sharing),
+    participants,
+  };
 }
 
 class DeskControlService {
@@ -149,12 +157,18 @@ class DeskControlService {
   state() {
     const observed = this.#stateService?.getState() ?? {};
     const inCall = this.#snapshot.in_call || observed.inCall === true;
+    // The call toolbar's data-state is the source of truth. The WebRTC state
+    // service reports the microphone as unmuted while Teams shows it muted, and
+    // reports sharing while the screen picker is still open, so it is only the
+    // fallback for a snapshot without toolbar state.
+    const snap = this.#snapshot;
     const mic = observed.microphoneControlState;
+    const observedMuted = mic === 'muted' || mic === 'unmuted' ? mic === 'muted' : null;
     return {
       in_call: inCall,
-      muted: inCall && (mic === 'muted' || mic === 'unmuted') ? mic === 'muted' : null,
-      camera: inCall ? observed.cameraEnabled === true : false,
-      sharing: inCall ? observed.screenSharing === true : false,
+      muted: inCall ? (snap.muted ?? observedMuted) : null,
+      camera: inCall ? (snap.camera ?? observed.cameraEnabled === true) : false,
+      sharing: inCall ? (snap.sharing ?? observed.screenSharing === true) : false,
       participants: inCall ? this.#snapshot.participants : [],
     };
   }
@@ -205,8 +219,8 @@ class DeskControlService {
       return started ? { ok: true, changed: true, sharing: true } : { ok: false, error: 'share did not start' };
     }
 
-    const clicked = (await this.#click('stopShareButton')) || (await this.#click('shareButton'));
-    if (!clicked) return { ok: false, error: 'stop sharing button not found' };
+    // Teams has no separate stop control: the share button stops a running share.
+    if (!(await this.#click('shareButton'))) return { ok: false, error: 'shareButton not found' };
     const stopped = await this.#waitFor(() => !this.state().sharing, this.#timeouts.shareStop);
     return stopped ? { ok: true, changed: true, sharing: false } : { ok: false, error: 'share did not stop' };
   }
@@ -253,7 +267,7 @@ class DeskControlService {
     let target = parsed.href;
     try {
       const current = new URL(contents.getURL());
-      if (current.protocol === 'https:' && /(^|\.)teams\.(microsoft\.com|live\.com|cloud\.microsoft)$/.test(current.hostname)) {
+      if (current.protocol === 'https:' && isTeamsHost(current.hostname)) {
         target = current.origin + parsed.pathname + parsed.search + parsed.hash;
       }
     } catch {

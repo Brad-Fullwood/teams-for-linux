@@ -49,12 +49,13 @@ The work-assistant client is `scripts/teams_desk.py`.
 - Every Teams selector is in `SELECTORS` in `app/browser/tools/deskControlCore.js`. Fix a changed
   attribute there.
 
-## Not verified against a live meeting
+## Checked in a live meeting
 
-Selectors come from the Teams web bundle in the service worker cache on 2026-12-11. The toolbar buttons
-(`calling-mic-button`, `calling-video-button`, `calling-share-button`, `calling-hangup-main-button`) are in
-the calling test id enum, the share tray item inside `share-tray-v3-screens` and `stop-sharing` are guesses,
-and whether remote video plays in a `<video>` with a MediaStream or in a `<canvas>` is not known. Speaking
-is read from the speaker ring's computed style. Teams may stop drawing remote video while its own window
-is hidden or minimised, which would freeze the strip. Only the root window is handled, not multi-account
-profile views.
+The selectors were checked on 2026-12-13 in a Meet now meeting with two anonymous guests, with Teams served
+through Defender for Cloud Apps (`*.mcas.ms`). The toolbar buttons are `#microphone-button`, `#video-button`,
+`#share-button` and `hangup-main-btn`, and their `data-state` gives mute, camera and sharing. The state service
+is only the fallback, because it reports the microphone as unmuted while Teams shows it muted and reports
+sharing while the screen picker is open. The share tray item is `share-screen-window-or-tab`, and the share
+button stops a running share. Remote video plays in a `<video>` with a MediaStream and keeps playing while the
+Teams window is hidden. Speaking is the `data-is-speaking` attribute of `voice-level-stream-outline`. Only the
+root window is handled, not multi-account profile views.

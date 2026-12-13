@@ -7,39 +7,42 @@
  *
  * Every selector Teams can change lives in SELECTORS. A live check that finds a
  * changed attribute fixes it here and nowhere else. Each entry is a list of
- * candidates tried in order: data-tid first, element ids and aria labels last.
+ * candidates tried in order.
  *
- * Source of the data-tid values: the Teams web bundle in the service worker
- * cache on 2026-12-11 (the calling test id enum and the stage item renderers).
- * Values marked "unverified" were not found in that bundle or were found only
- * in a module that may not be the meeting toolbar. The live test in
- * .scratch/prompter-redesign/job-teams-desk-control.md (work-assistant repo)
- * checks each one.
+ * The values were checked in a live meeting on 2026-12-13 (Teams behind
+ * Defender for Cloud Apps, two anonymous guests), following the test plan in
+ * .scratch/prompter-redesign/job-teams-desk-control.md (work-assistant repo).
  */
 
 const SELECTORS = {
-  // Toolbar. The enum gives calling-*-button, the older toolbar used ids.
-  micButton: ['[data-tid="calling-mic-button"]', '#microphone-button', '[data-tid="microphone-button"]'],
-  cameraButton: ['[data-tid="calling-video-button"]', '#video-button', '[data-tid="video-button"]'],
-  shareButton: ['[data-tid="calling-share-button"]', '#share-button', '[data-tid="share-button"]'],
-  leaveButton: ['[data-tid="calling-hangup-main-button"]', '#hangup-button', '[data-tid="hangup-button"]'],
-  // Share tray: the screens section is in the bundle, the clickable item inside it is unverified.
-  shareScreenItem: [
-    '[data-tid="share-tray-v3-screens"] button',
-    '[data-tid="share-tray-v3-screens"] [role="button"]',
-    '[data-tid="share-tray-v3-screens"] [role="option"]',
-    '[data-tid="share-tray-v3-screens"]',
-  ],
-  // Unverified: stop-sharing is in the bundle, its place in the sharing bar is not.
-  stopShareButton: ['[data-tid="stop-sharing"]', '[data-tid="stop-sharing-button"]', '#stop-sharing-button'],
-  prejoinJoinButton: ['[data-tid="calling-prejoin-join-button"]', '#prejoin-join-button'],
+  // Meeting toolbar, checked in a live meeting on 2026-12-13. Mic, camera and
+  // share carry only an id. Their data-state attribute gives the toolbar state
+  // (TOOLBAR_STATES below).
+  micButton: ['#microphone-button'],
+  cameraButton: ['#video-button'],
+  shareButton: ['#share-button'],
+  leaveButton: ['[data-tid="hangup-main-btn"]', '#hangup-button'],
+  // Share tray item that starts getDisplayMedia ("Share a screen, window, or tab").
+  shareScreenItem: ['[data-tid="share-screen-window-or-tab"]'],
+  // Signed-in prejoin screen.
+  prejoinJoinButton: ['[data-tid="prejoin-join-button"]'],
   // Stage tiles.
   tileName: ['[data-tid="calling-stage-item-info-bar-participant-info"]', '[data-tid="participant-info-nametag"]'],
   stream: ['[data-tid="calling-stream"]'],
   handRaised: ['[data-tid="raise-hand-stream-outline"]'],
-  speakerRing: ['[data-tid="participant-speaker-ring"]'],
+  // Carries data-is-speaking="true" while the participant talks.
+  voiceLevel: ['[data-tid="voice-level-stream-outline"]'],
   videoDisabled: ['[data-cid="stage-video-disabled"]'],
   self: ['[data-tid="calling-myself-video"]', '[data-tid="myself-video"]', '[data-tid="calling-myself-video-container"]'],
+};
+
+// data-state values of the toolbar buttons that mean off (mic, camera) or on
+// (share). Other values seen: mic-volume-renderer (unmuted), call-video
+// (camera on), call-control-present-new (not sharing).
+const TOOLBAR_STATES = {
+  micOff: 'mic-off',
+  cameraOff: 'call-video-off',
+  sharing: 'call-control-stop-presenting-new',
 };
 
 function first(root, key) {
@@ -90,9 +93,9 @@ function liveVideoTrack(stream) {
 }
 
 /**
- * The media a tile shows, for the strip to mirror. Unverified until the live
- * test: Teams may render remote video into a <video> with a MediaStream or into
- * a <canvas>. Returns { kind: 'stream', stream } or { kind: 'canvas', canvas } or null.
+ * The media a tile shows, for the strip to mirror. Remote video plays in a
+ * <video> with a MediaStream. The <canvas> case is kept for tiles Teams draws
+ * itself. Returns { kind: 'stream', stream } or { kind: 'canvas', canvas } or null.
  */
 function tileMedia(tile) {
   const stream = first(tile, 'stream');
@@ -104,20 +107,9 @@ function tileMedia(tile) {
   return null;
 }
 
-/**
- * Speaking shows as a ring whose class name is hashed, so the ring's computed
- * style is read instead: a visible border, outline or shadow counts as
- * speaking. Unverified until the live test.
- */
-function isSpeaking(tile, getStyle) {
-  const ring = first(tile, 'speakerRing');
-  if (!ring || typeof getStyle !== 'function' || first(tile, 'handRaised')) return false;
-  const style = getStyle(ring) || {};
-  const width = (v) => Number.parseFloat(v) || 0;
-  return (style.boxShadow && style.boxShadow !== 'none')
-    || (style.borderStyle && style.borderStyle !== 'none' && width(style.borderWidth) > 0)
-    || (style.outlineStyle && style.outlineStyle !== 'none' && width(style.outlineWidth) > 0)
-    || false;
+/** Teams marks the speaking tile on its voice level outline. */
+function isSpeaking(tile) {
+  return first(tile, 'voiceLevel')?.getAttribute?.('data-is-speaking') === 'true';
 }
 
 /**
@@ -126,7 +118,7 @@ function isSpeaking(tile, getStyle) {
  * only the tiles that fit its own layout, so a large meeting lists the
  * participants on stage, not the whole roster.
  */
-function readTiles(root, getStyle) {
+function readTiles(root) {
   const tiles = [];
   const seen = new Set();
   for (const nameEl of all(root, 'tileName')) {
@@ -141,7 +133,7 @@ function readTiles(root, getStyle) {
     tiles.push({
       name,
       video: media !== null && !first(tile, 'videoDisabled'),
-      speaking: isSpeaking(tile, getStyle),
+      speaking: isSpeaking(tile),
       hand: first(tile, 'handRaised') !== null,
       media,
     });
@@ -151,6 +143,22 @@ function readTiles(root, getStyle) {
 
 function inCall(root) {
   return first(root, 'leaveButton') !== null;
+}
+
+/**
+ * Mic, camera and share state from the toolbar buttons' data-state. A value is
+ * null when its button is missing or has no data-state.
+ */
+function toolbarState(root) {
+  const read = (key) => first(root, key)?.getAttribute?.('data-state') || null;
+  const mic = read('micButton');
+  const camera = read('cameraButton');
+  const share = read('shareButton');
+  return {
+    muted: mic === null ? null : mic === TOOLBAR_STATES.micOff,
+    camera: camera === null ? null : camera !== TOOLBAR_STATES.cameraOff,
+    sharing: share === null ? null : share === TOOLBAR_STATES.sharing,
+  };
 }
 
 function initials(name) {
@@ -204,6 +212,8 @@ module.exports = {
   tileMedia,
   isSpeaking,
   inCall,
+  toolbarState,
+  TOOLBAR_STATES,
   initials,
   stripLayout,
   clickScript,

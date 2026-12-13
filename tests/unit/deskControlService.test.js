@@ -55,13 +55,13 @@ function makeService({ config = makeConfig(), page = () => null, graphApiClient 
 // A page where the toolbar buttons exist: a click on the mic, camera, share,
 // or hang up button flips the matching state field.
 function toolbarPage(code, state) {
-  if (code.includes('calling-mic-button')) {
+  if (code.includes('microphone-button')) {
     state.microphoneControlState = state.microphoneControlState === 'muted' ? 'unmuted' : 'muted';
-    return '[data-tid="calling-mic-button"]';
+    return '#microphone-button';
   }
-  if (code.includes('calling-hangup-main-button')) {
+  if (code.includes('hangup-main-btn')) {
     state.inCall = false;
-    return '[data-tid="calling-hangup-main-button"]';
+    return '[data-tid="hangup-main-btn"]';
   }
   return null;
 }
@@ -119,7 +119,7 @@ describe('DeskControlService mute and camera', () => {
     });
     const reply = await service.handle('mute', 'on');
     assert.deepStrictEqual(reply, { ok: true, changed: true, muted: true });
-    assert.ok(scripts.some((code) => code.includes('calling-mic-button')));
+    assert.ok(scripts.some((code) => code.includes('microphone-button')));
   });
 
   it('reports the button as not found when the click script finds nothing', async () => {
@@ -194,9 +194,9 @@ describe('DeskControlService join', () => {
         return undefined;
       }
       if (code.includes('.some(')) return true;
-      if (code.includes('calling-prejoin-join-button')) {
+      if (code.includes('prejoin-join-button')) {
         state.inCall = true;
-        return '#prejoin-join-button';
+        return '[data-tid="prejoin-join-button"]';
       }
       return null;
     };
@@ -211,15 +211,15 @@ describe('DeskControlService command order', () => {
   it('runs two commands started together one after the other', async () => {
     const order = [];
     const page = (code, state) => {
-      if (code.includes('calling-mic-button')) {
+      if (code.includes('microphone-button')) {
         order.push('mic');
         state.microphoneControlState = 'muted';
-        return '[data-tid="calling-mic-button"]';
+        return '#microphone-button';
       }
-      if (code.includes('calling-video-button')) {
+      if (code.includes('video-button')) {
         order.push('video');
         state.cameraEnabled = true;
-        return '[data-tid="calling-video-button"]';
+        return '#video-button';
       }
       return null;
     };
@@ -234,6 +234,24 @@ describe('DeskControlService command order', () => {
     assert.strictEqual(mute.ok, true);
     assert.strictEqual(camera.ok, true);
     assert.deepStrictEqual(order, ['mic', 'video']);
+  });
+});
+
+describe('DeskControlService share off', () => {
+  it('clicks the share button to stop a running share', async () => {
+    const { service, scripts } = makeService({
+      current: { inCall: true, screenSharing: true },
+      page: (code, state) => {
+        if (code.includes('share-button')) {
+          state.screenSharing = false;
+          return '#share-button';
+        }
+        return null;
+      },
+    });
+    const reply = await service.handle('share', 'off');
+    assert.deepStrictEqual(reply, { ok: true, changed: true, sharing: false });
+    assert.ok(!scripts.some((code) => code.includes('stop-sharing')));
   });
 });
 
@@ -256,6 +274,32 @@ describe('DeskControlService start', () => {
       const state = service.state();
       assert.strictEqual(state.in_call, true);
       assert.deepStrictEqual(state.participants, [{ name: 'Ada', video: true, speaking: false, hand: true }]);
+    } finally {
+      await service.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers the toolbar state in the snapshot over the state service', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desk-svc-'));
+    const socketPath = path.join(dir, 'control.sock');
+    const config = makeConfig({ deskControl: { socketPath } });
+    const { service, contents, ipcMain } = makeService({
+      config,
+      current: { inCall: true, microphoneControlState: 'unmuted', cameraEnabled: true, screenSharing: true },
+    });
+    try {
+      await service.start();
+      ipcMain.emit('desk-control-snapshot', { sender: contents }, {
+        in_call: true, muted: true, camera: false, sharing: false, participants: [],
+      });
+      let state = service.state();
+      assert.deepStrictEqual([state.muted, state.camera, state.sharing], [true, false, false]);
+      ipcMain.emit('desk-control-snapshot', { sender: contents }, {
+        in_call: true, muted: 'yes', camera: null, participants: [],
+      });
+      state = service.state();
+      assert.deepStrictEqual([state.muted, state.camera, state.sharing], [false, true, true]);
     } finally {
       await service.stop();
       fs.rmSync(dir, { recursive: true, force: true });

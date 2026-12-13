@@ -16,7 +16,7 @@
  * it apart (app/deskControl/videoStripWindow.js). It reads the DOM only and
  * clicks nothing. Closing the strip by hand keeps it closed until the next call.
  */
-const { readTiles, inCall, initials, stripLayout } = require('./deskControlCore');
+const { readTiles, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
 
 const LOG_PREFIX = '[DESK_CONTROL]';
 const POLL_MS = 1000;
@@ -58,17 +58,18 @@ class DeskControl {
 		try {
 			const doc = win.document;
 			const call = inCall(doc);
-			const tiles = call ? readTiles(doc, (el) => win.getComputedStyle(el)) : [];
-			this.#report(call, tiles);
+			const tiles = call ? readTiles(doc) : [];
+			this.#report(call, call ? toolbarState(doc) : { muted: null, camera: null, sharing: null }, tiles);
 			this.#syncStrip(win, call, tiles);
 		} catch (error) {
 			console.error(`${LOG_PREFIX} Tick failed`, { message: error.message });
 		}
 	}
 
-	#report(call, tiles) {
+	#report(call, toolbar, tiles) {
 		const snapshot = {
 			in_call: call,
+			...toolbar,
 			participants: tiles.map(({ name, video, speaking, hand }) => ({ name, video, speaking, hand })),
 		};
 		const json = JSON.stringify(snapshot);

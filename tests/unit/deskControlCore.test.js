@@ -207,34 +207,54 @@ describe('deskControlCore readTiles', () => {
 });
 
 describe('deskControlCore isSpeaking', () => {
-  const ringTile = (...extra) => el('div').append(
+  const voiceTile = (speaking) => el('div').append(
     tid('calling-stage-item-info-bar-participant-info', { text: 'Ada' }),
-    tid('participant-speaker-ring'),
-    ...extra,
+    tid('voice-level-stream-outline', { attrs: { 'data-is-speaking': speaking } }),
   );
 
-  it('is true when the ring has a box shadow', () => {
-    const t = ringTile();
-    const getStyle = () => ({ boxShadow: '0 0 0 2px blue' });
-    assert.strictEqual(core.isSpeaking(t, getStyle), true);
+  it('is true when the voice level outline says speaking', () => {
+    assert.strictEqual(core.isSpeaking(voiceTile('true')), true);
   });
 
-  it('is false when the ring has no shadow, border or outline', () => {
-    const t = ringTile();
-    const getStyle = () => ({ boxShadow: 'none', borderStyle: 'none', outlineStyle: 'none' });
-    assert.strictEqual(core.isSpeaking(t, getStyle), false);
+  it('is false when the voice level outline says not speaking', () => {
+    assert.strictEqual(core.isSpeaking(voiceTile('false')), false);
   });
 
-  it('is false when the tile also shows a raised hand', () => {
-    const t = ringTile(tid('raise-hand-stream-outline'));
-    const getStyle = () => ({ boxShadow: '0 0 0 2px blue' });
-    assert.strictEqual(core.isSpeaking(t, getStyle), false);
+  it('is false when the tile has no voice level outline', () => {
+    const t = el('div').append(tid('calling-stage-item-info-bar-participant-info', { text: 'Ada' }));
+    assert.strictEqual(core.isSpeaking(t), false);
+  });
+});
+
+describe('deskControlCore toolbarState', () => {
+  const button = (id, state) => el('button', { attrs: { id, 'data-state': state } });
+
+  it('reads muted, camera off and sharing from the toolbar data-state', () => {
+    const root = el('div').append(
+      button('microphone-button', 'mic-off'),
+      button('video-button', 'call-video-off'),
+      button('share-button', 'call-control-stop-presenting-new'),
+    );
+    assert.deepStrictEqual(core.toolbarState(root), { muted: true, camera: false, sharing: true });
+  });
+
+  it('reads unmuted, camera on and not sharing', () => {
+    const root = el('div').append(
+      button('microphone-button', 'mic-volume-renderer'),
+      button('video-button', 'call-video'),
+      button('share-button', 'call-control-present-new'),
+    );
+    assert.deepStrictEqual(core.toolbarState(root), { muted: false, camera: true, sharing: false });
+  });
+
+  it('reports null for each button that is missing', () => {
+    assert.deepStrictEqual(core.toolbarState(el('div')), { muted: null, camera: null, sharing: null });
   });
 });
 
 describe('deskControlCore inCall', () => {
   it('is true when the hang up button is on the page', () => {
-    const root = el('div').append(tid('calling-hangup-main-button'));
+    const root = el('div').append(tid('hangup-main-btn'));
     assert.strictEqual(core.inCall(root), true);
   });
 
@@ -251,13 +271,13 @@ function evaluate(code, doc) {
 describe('deskControlCore clickScript and presentScript', () => {
   it('clickScript names the mic button and clicks the first match', () => {
     const code = core.clickScript('micButton');
-    assert.ok(code.includes('calling-mic-button'));
+    assert.ok(code.includes('microphone-button'));
 
     const mic = el('button');
     const doc = {
-      querySelector: (selector) => (selector === '[data-tid="calling-mic-button"]' ? mic : null),
+      querySelector: (selector) => (selector === '#microphone-button' ? mic : null),
     };
-    assert.strictEqual(evaluate(code, doc), '[data-tid="calling-mic-button"]');
+    assert.strictEqual(evaluate(code, doc), '#microphone-button');
     assert.strictEqual(mic.clicks, 1);
   });
 
@@ -280,7 +300,7 @@ describe('deskControlCore clickScript and presentScript', () => {
 
   it('presentScript is true when the leave button is on the page', () => {
     const code = core.presentScript('leaveButton');
-    const doc = { querySelector: (s) => (s === '[data-tid="calling-hangup-main-button"]' ? el('button') : null) };
+    const doc = { querySelector: (s) => (s === '[data-tid="hangup-main-btn"]' ? el('button') : null) };
     assert.strictEqual(evaluate(code, doc), true);
   });
 
