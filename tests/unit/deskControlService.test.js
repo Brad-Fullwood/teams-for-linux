@@ -10,7 +10,7 @@ const { EventEmitter } = require('node:events');
 const { DeskControlService } = require('../../app/deskControl/index');
 const popups = require('../../app/deskControl/videoStripWindow');
 
-const TIMEOUTS = { toggle: 200, tray: 200, shareStart: 200, shareStop: 200, leave: 200, signedIn: 200, prejoin: 200, joined: 200 };
+const TIMEOUTS = { toggle: 200, tray: 200, shareStart: 200, shareStop: 200, leave: 200, signedIn: 200, prejoin: 200, joined: 200, roster: 200, admitOne: 200, admit: 2000 };
 const MEETING_URL = 'https://teams.microsoft.com/l/meetup-join/abc';
 
 function makeConfig(extra = {}) {
@@ -38,6 +38,11 @@ function makeService({ config = makeConfig(), page = () => null, graphApiClient 
     executeJavaScript: async (code) => {
       scripts.push(code);
       return page(code, state);
+    },
+    frames: 0,
+    capturePage: async () => {
+      contents.frames += 1;
+      return {};
     },
   };
   const ipcMain = new EventEmitter();
@@ -76,6 +81,9 @@ describe('DeskControlService state', () => {
       sharing: false,
       guest_screen: null,
       participants: [],
+      lobby: [],
+      lobby_count: 0,
+      people: null,
     });
   });
 
@@ -352,4 +360,127 @@ describe('desk control popup windows', () => {
       assert.deepStrictEqual([options.frame, options.show, options.title], [false, false, title]);
     });
   }
+});
+
+// Starts the service on a temporary socket, sends one snapshot from the page
+// and runs fn. Stops the service and removes the socket afterwards.
+async function withSnapshot(options, snapshot, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desk-svc-'));
+  const made = makeService({ ...options, config: makeConfig({ deskControl: { socketPath: path.join(dir, 'control.sock') } }) });
+  try {
+    await made.service.start();
+    made.ipcMain.emit('desk-control-snapshot', { sender: made.contents }, snapshot);
+    await fn(made);
+  } finally {
+    await made.service.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe('DeskControlService lobby and people', () => {
+  it('reports the lobby and people from the snapshot, capped and checked', async () => {
+    const lobby = Array.from({ length: 120 }, (_, i) => `Guest ${i}`);
+    await withSnapshot({}, { in_call: true, participants: [], lobby: [...lobby, 7, ''], lobby_count: 122, people: 9 }, ({ service }) => {
+      const state = service.state();
+      assert.strictEqual(state.lobby.length, 100);
+      assert.strictEqual(state.lobby[0], 'Guest 0');
+      assert.strictEqual(state.lobby_count, 122);
+      assert.strictEqual(state.people, 9);
+    });
+    await withSnapshot({}, { in_call: true, participants: [], lobby: 'x', lobby_count: -1, people: 'nine' }, ({ service }) => {
+      const state = service.state();
+      assert.deepStrictEqual([state.lobby, state.lobby_count, state.people], [[], 0, null]);
+    });
+  });
+});
+
+// A page with a People pane and `waiting` guests in the lobby. Admit asks to
+// confirm each unverified guest. Rows exist only once a frame was drawn after
+// the pane opened, as in a hidden Teams window.
+function lobbyPage(contents, waiting, { confirm = true, stuck = false } = {}) {
+  const page = { open: false, openedAt: null, confirming: false, waiting, closes: 0 };
+  page.run = (code) => {
+    const rendered = page.open && contents.frames > page.openedAt;
+    if (code.includes('aria-expanded')) return page.open;
+    if (code.includes('.size') && code.includes('participantsInLobby-')) return rendered ? page.waiting : 0;
+    if (code.includes('admit-suspected-admit-button') && code.includes('.some(')) return page.confirming;
+    if (code.includes('admit-suspected-admit-button')) {
+      if (!page.confirming) return null;
+      page.confirming = false;
+      page.waiting -= 1;
+      return '[data-tid="admit-suspected-admit-button"]';
+    }
+    if (code.includes('Admit participant in lobby')) {
+      if (!rendered || page.waiting === 0) return null;
+      if (stuck) return 'admit';
+      if (confirm) page.confirming = true;
+      else page.waiting -= 1;
+      return 'admit';
+    }
+    if (code.includes('#roster-button')) {
+      page.open = !page.open;
+      page.openedAt = contents.frames;
+      if (!page.open) page.closes += 1;
+      return '#roster-button';
+    }
+    return null;
+  };
+  return page;
+}
+
+async function admitWith(snapshot, setup) {
+  let page;
+  let reply;
+  let contents;
+  await withSnapshot({ page: (code) => page.run(code) }, snapshot, async (made) => {
+    contents = made.contents;
+    page = setup(made.contents);
+    reply = await made.service.handle('admit');
+  });
+  return { reply, page, contents };
+}
+
+describe('DeskControlService admit', () => {
+  const waitingSnapshot = { in_call: true, participants: [], lobby: ['Guest Four'], lobby_count: 2 };
+
+  it('refuses outside a call', async () => {
+    const { service } = makeService();
+    assert.deepStrictEqual(await service.handle('admit'), { ok: false, error: 'not in a call' });
+  });
+
+  it('changes nothing when nobody waits', async () => {
+    const { reply } = await admitWith({ in_call: true, participants: [] }, (contents) => lobbyPage(contents, 0));
+    assert.deepStrictEqual(reply, { ok: true, changed: false, admitted: 0 });
+  });
+
+  it('admits everyone, confirms unverified guests and closes the pane it opened', async () => {
+    const { reply, page, contents } = await admitWith(waitingSnapshot, (c) => lobbyPage(c, 2));
+    assert.deepStrictEqual(reply, { ok: true, changed: true, admitted: 2 });
+    assert.strictEqual(page.waiting, 0);
+    assert.strictEqual(page.open, false);
+    assert.ok(contents.frames > 0, 'frames were drawn for the hidden window');
+  });
+
+  it('admits guests that need no confirm', async () => {
+    const { reply } = await admitWith(waitingSnapshot, (c) => lobbyPage(c, 3, { confirm: false }));
+    assert.deepStrictEqual(reply, { ok: true, changed: true, admitted: 3 });
+  });
+
+  it('leaves a pane open that was already open', async () => {
+    const { reply, page } = await admitWith(waitingSnapshot, (c) => {
+      const p = lobbyPage(c, 1);
+      p.open = true;
+      p.openedAt = -1;
+      return p;
+    });
+    assert.deepStrictEqual(reply, { ok: true, changed: true, admitted: 1 });
+    assert.strictEqual(page.open, true);
+    assert.strictEqual(page.closes, 0);
+  });
+
+  it('reports a guest who stays waiting and still closes the pane', async () => {
+    const { reply, page } = await admitWith(waitingSnapshot, (c) => lobbyPage(c, 1, { stuck: true }));
+    assert.deepStrictEqual(reply, { ok: false, error: 'guest still waiting after Admit', admitted: 0 });
+    assert.strictEqual(page.open, false);
+  });
 });

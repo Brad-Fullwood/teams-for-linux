@@ -2,9 +2,10 @@
  * Desk control browser tool (deskControl.enabled, off by default).
  *
  * Once a second it reads the meeting stage (deskControlCore.readTiles) and
- * 1. sends the call snapshot {in_call, participants} to the main process on
- *    the `desk-control-snapshot` IPC channel when it changes, for the desk
- *    control socket (app/deskControl) to report, and
+ * 1. sends the call snapshot {in_call, toolbar state, participants, lobby,
+ *    people} to the main process on the `desk-control-snapshot` IPC channel
+ *    when it changes, for the desk control socket (app/deskControl) to
+ *    report, and
  * 2. keeps the "Teams video strip" window open while a call runs: a
  *    same-origin popup that mirrors each remote participant's video, or their
  *    initials when the camera is off, with the name under it.
@@ -20,7 +21,7 @@
  * keeps it closed until the next call, and closing the guest screen keeps it
  * closed until the next share.
  */
-const { readTiles, holdTiles, readGuestScreen, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
+const { readTiles, holdTiles, readGuestScreen, readLobby, readPeople, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
 
 const LOG_PREFIX = '[DESK_CONTROL]';
 const POLL_MS = 1000;
@@ -79,7 +80,8 @@ class DeskControl {
 			const tiles = this.#held.map((entry) => entry.tile);
 			const toolbar = call ? toolbarState(doc) : { muted: null, camera: null, sharing: null };
 			const screen = call ? readGuestScreen(doc, toolbar.sharing) : null;
-			this.#report(call, toolbar, tiles, screen);
+			const roster = call ? { lobby: readLobby(doc), people: readPeople(doc) } : { lobby: { names: [], count: 0 }, people: null };
+			this.#report(call, toolbar, tiles, screen, roster);
 			this.#syncStrip(win, call, tiles);
 			this.#syncScreen(win, screen);
 		} catch (error) {
@@ -87,12 +89,15 @@ class DeskControl {
 		}
 	}
 
-	#report(call, toolbar, tiles, screen) {
+	#report(call, toolbar, tiles, screen, roster) {
 		const snapshot = {
 			in_call: call,
 			...toolbar,
 			guest_screen: screen ? { name: screen.name } : null,
 			participants: tiles.map(({ name, video, speaking, hand }) => ({ name, video, speaking, hand })),
+			lobby: roster.lobby.names,
+			lobby_count: roster.lobby.count,
+			people: roster.people,
 		};
 		const json = JSON.stringify(snapshot);
 		if (json === this.#lastSnapshot) return;

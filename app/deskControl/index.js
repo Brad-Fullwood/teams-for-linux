@@ -3,12 +3,14 @@
  * without the Teams window (deskControl.enabled, off by default).
  *
  * Commands (socketServer.js has the wire format):
- *   state                      {in_call, muted, camera, sharing, guest_screen, participants}
+ *   state                      {in_call, muted, camera, sharing, guest_screen, participants,
+ *                              lobby, lobby_count, people}
  *   join <meeting url|event id> opens the meeting and presses Join now
  *   share on|off               starts the screen share through getDisplayMedia,
  *                              so the xdg portal picker answers, or stops it
  *   mute on|off, camera on|off
  *   leave
+ *   admit                      admits everyone waiting in the lobby
  * It sends no chat or mail and is separate from the read-only MCP.
  *
  * State comes from two places. TeamsStateService (app/control) gives mute,
@@ -29,7 +31,7 @@
 const os = require('node:os');
 const { isTeamsHost } = require('../helpers/teamsHosts');
 const path = require('node:path');
-const { clickScript, presentScript } = require('../browser/tools/deskControlCore');
+const { clickScript, presentScript, countScript } = require('../browser/tools/deskControlCore');
 const { startDeskSocketServer } = require('./socketServer');
 
 const LOG_PREFIX = '[DESK_CONTROL]';
@@ -45,6 +47,9 @@ const TIMEOUTS = {
   signedIn: 75000,
   prejoin: 60000,
   joined: 30000,
+  roster: 10000,
+  admitOne: 10000,
+  admit: 50000,
 };
 const POLL_MS = 250;
 
@@ -70,6 +75,11 @@ function sanitiseSnapshot(snapshot) {
     sharing: flag(snapshot.sharing),
     guest_screen: typeof snapshot.guest_screen?.name === 'string' ? { name: snapshot.guest_screen.name.slice(0, MAX_NAME) } : null,
     participants,
+    lobby: (Array.isArray(snapshot.lobby) ? snapshot.lobby.slice(0, MAX_PARTICIPANTS) : [])
+      .filter((name) => typeof name === 'string' && name.trim())
+      .map((name) => name.slice(0, MAX_NAME)),
+    lobby_count: Number.isInteger(snapshot.lobby_count) && snapshot.lobby_count > 0 ? snapshot.lobby_count : 0,
+    people: Number.isInteger(snapshot.people) && snapshot.people >= 0 ? snapshot.people : null,
   };
 }
 
@@ -79,7 +89,7 @@ class DeskControlService {
   #stateService;
   #graphApiClient;
   #ipcMain;
-  #snapshot = { in_call: false, participants: [] };
+  #snapshot = { in_call: false, participants: [], lobby: [], lobby_count: 0, people: null };
   #socket = null;
   #queue = Promise.resolve();
   #onSnapshot = null;
@@ -155,6 +165,8 @@ class DeskControlService {
         return this.#leave();
       case 'join':
         return this.#join(arg);
+      case 'admit':
+        return this.#admit();
       default:
         return { ok: false, error: `unknown command: ${cmd}` };
     }
@@ -176,7 +188,10 @@ class DeskControlService {
       camera: inCall ? (snap.camera ?? observed.cameraEnabled === true) : false,
       sharing: inCall ? (snap.sharing ?? observed.screenSharing === true) : false,
       guest_screen: inCall ? (snap.guest_screen ?? null) : null,
-      participants: inCall ? this.#snapshot.participants : [],
+      participants: inCall ? snap.participants : [],
+      lobby: inCall ? (snap.lobby ?? []) : [],
+      lobby_count: inCall ? (snap.lobby_count ?? 0) : 0,
+      people: inCall ? (snap.people ?? null) : null,
     };
   }
 
@@ -237,6 +252,61 @@ class DeskControlService {
     if (!(await this.#click('leaveButton'))) return { ok: false, error: 'leaveButton not found' };
     const left = await this.#waitFor(() => !this.state().in_call, this.#timeouts.leave);
     return left ? { ok: true, changed: true, in_call: false } : { ok: false, error: 'still in the call' };
+  }
+
+  // A hidden window draws no frames, so panes such as the roster mount but do
+  // not render until one is drawn. capturePage draws one even while the window
+  // is hidden (the default stayHidden false).
+  async #frame() {
+    const contents = this.#getWebContents();
+    await contents?.capturePage?.().catch(() => null);
+  }
+
+  async #count(key) {
+    return Number(await this.#run(countScript(key))) || 0;
+  }
+
+  /**
+   * Admits everyone in the lobby through the People pane, one row at a time,
+   * confirming the dialog Teams shows for unverified guests. Opens the pane
+   * when it is closed and closes it again. Each row's own Admit button is
+   * used because that route was tested live with unverified guests.
+   */
+  async #admit() {
+    const before = this.state();
+    if (!before.in_call) return { ok: false, error: 'not in a call' };
+    if (before.lobby_count === 0) return { ok: true, changed: false, admitted: 0 };
+    let admitted = 0;
+    let opened = false;
+    try {
+      if (!(await this.#run(presentScript('rosterOpen')))) {
+        if (!(await this.#click('rosterButton'))) return { ok: false, error: 'rosterButton not found', admitted };
+        opened = true;
+      }
+      const rows = await this.#waitFor(async () => {
+        await this.#frame();
+        return (await this.#count('lobbyRow')) > 0;
+      }, this.#timeouts.roster);
+      if (!rows) return { ok: false, error: 'nobody waiting in the People pane', admitted };
+      const end = Date.now() + this.#timeouts.admit;
+      for (let waiting = await this.#count('lobbyRow'); waiting > 0; waiting = await this.#count('lobbyRow')) {
+        if (Date.now() >= end) return { ok: false, error: 'admit timed out', admitted };
+        if (!(await this.#click('admitButton'))) return { ok: false, error: 'admitButton not found', admitted };
+        const gone = await this.#waitFor(async () => {
+          await this.#frame();
+          if (await this.#run(presentScript('admitUnverified'))) await this.#click('admitUnverified');
+          return (await this.#count('lobbyRow')) < waiting;
+        }, this.#timeouts.admitOne);
+        if (!gone) return { ok: false, error: 'guest still waiting after Admit', admitted };
+        admitted += 1;
+      }
+      return { ok: true, changed: admitted > 0, admitted };
+    } finally {
+      if (opened && (await this.#run(presentScript('rosterOpen')).catch(() => false))) {
+        await this.#click('rosterButton').catch(() => null);
+        await this.#frame();
+      }
+    }
   }
 
   #isMeetingUrl(url) {

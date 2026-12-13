@@ -6,16 +6,16 @@ const assert = require('node:assert');
 const core = require('../../app/browser/tools/deskControlCore');
 
 // Minimal DOM: elements with attributes, children and text. The selector
-// helper handles only what SELECTORS uses: a tag, #id, [attr="value"]
-// compounds, and the "A B" descendant form.
+// helper handles only what SELECTORS uses: a tag, #id, [attr="value"] and
+// [attr^="prefix"] compounds, and the "A B" descendant form.
 function parseCompound(text) {
   const parts = [];
-  const re = /\[([\w-]+)="([^"]*)"\]|#([\w-]+)|([a-zA-Z][\w-]*)/g;
+  const re = /\[([\w-]+)(\^?)="([^"]*)"\]|#([\w-]+)|([a-zA-Z][\w-]*)/g;
   let match;
   while ((match = re.exec(text)) !== null) {
-    if (match[1]) parts.push({ attr: match[1], value: match[2] });
-    else if (match[3]) parts.push({ attr: 'id', value: match[3] });
-    else parts.push({ tag: match[4].toLowerCase() });
+    if (match[1]) parts.push({ attr: match[1], prefix: match[2] === '^', value: match[3] });
+    else if (match[4]) parts.push({ attr: 'id', value: match[4] });
+    else parts.push({ tag: match[5].toLowerCase() });
   }
   return parts;
 }
@@ -23,12 +23,14 @@ function parseCompound(text) {
 function matchesCompound(el, compound) {
   return parseCompound(compound).every((part) => {
     if (part.tag) return el.tagName === part.tag;
-    return el.getAttribute(part.attr) === part.value;
+    const value = el.getAttribute(part.attr);
+    return part.prefix ? value?.startsWith(part.value) === true : value === part.value;
   });
 }
 
 function matchesSelector(el, selector) {
-  const steps = selector.trim().split(/\s+/);
+  // Split on spaces outside quotes.
+  const steps = selector.trim().match(/(?:[^\s"]+|"[^"]*")+/g);
   if (!matchesCompound(el, steps[steps.length - 1])) return false;
   let ancestor = el.parentElement;
   for (let i = steps.length - 2; i >= 0; i -= 1) {
@@ -304,6 +306,59 @@ describe('deskControlCore inCall', () => {
   });
 });
 
+// People button as Teams draws it: the people count, or the lobby badge in
+// its place while someone waits.
+function rosterButton({ people = null, badge = null } = {}) {
+  const button = el('button', { attrs: { id: 'roster-button', 'aria-expanded': 'false' } });
+  if (people !== null) button.append(tid('roster-button-tile', { text: String(people) }));
+  if (badge !== null) button.append(tid('roster-button-badge', { text: String(badge) }));
+  return button.append(el('span', { text: 'People' }));
+}
+
+describe('deskControlCore readLobby', () => {
+  it('is empty when nobody waits, even with an activity badge', () => {
+    assert.deepStrictEqual(core.readLobby(el('div').append(rosterButton({ people: 3 }))), { names: [], count: 0 });
+    assert.deepStrictEqual(core.readLobby(el('div').append(rosterButton({ badge: 1 }))), { names: [], count: 0 });
+  });
+
+  it('reads the popup name and the badge count with the pane closed', () => {
+    const root = el('div').append(
+      rosterButton({ badge: 2 }),
+      tid('ufd_lobby', { text: 'Waiting in the lobby' }),
+      tid('lobby-popup').append(tid('participants-in-lobby: Guest Four', { text: 'Guest Four' }), el('span', { text: '+1' })),
+    );
+    assert.deepStrictEqual(core.readLobby(root), { names: ['Guest Four'], count: 2 });
+  });
+
+  it('counts one waiting when only the banner shows', () => {
+    const root = el('div').append(rosterButton({ people: 3 }), tid('ufd_lobby', { text: 'Waiting in the lobby' }));
+    assert.deepStrictEqual(core.readLobby(root), { names: [], count: 1 });
+  });
+
+  it('reads every row of the open pane, each row once', () => {
+    const row = (name) => tid(`participantsInLobby-${name}`).append(
+      tid(`participantsInLobby-${name}-avatar`),
+      el('button', { attrs: { 'aria-label': 'Admit participant in lobby' } }),
+    );
+    const root = el('div').append(
+      rosterButton({ badge: 9 }),
+      tid('calling-roster-wrapper').append(row('Guest Three'), row('Guest Four')),
+    );
+    assert.deepStrictEqual(core.readLobby(root), { names: ['Guest Three', 'Guest Four'], count: 2 });
+  });
+});
+
+describe('deskControlCore readPeople', () => {
+  it('reads the number on the People button', () => {
+    assert.strictEqual(core.readPeople(el('div').append(rosterButton({ people: 9 }))), 9);
+  });
+
+  it('is null while the lobby badge replaces it, or with no button', () => {
+    assert.strictEqual(core.readPeople(el('div').append(rosterButton({ badge: 2 }))), null);
+    assert.strictEqual(core.readPeople(el('div')), null);
+  });
+});
+
 // Runs a generated script against a fake global document.
 function evaluate(code, doc) {
   return new Function('document', 'return ' + code)(doc);
@@ -320,6 +375,13 @@ describe('deskControlCore clickScript and presentScript', () => {
     };
     assert.strictEqual(evaluate(code, doc), '#microphone-button');
     assert.strictEqual(mic.clicks, 1);
+  });
+
+  it('countScript counts the matches of every candidate once', () => {
+    const rows = [el('div'), el('div')];
+    const doc = { querySelectorAll: (selector) => (selector.startsWith('[data-tid^="participantsInLobby-"]') ? rows : []) };
+    assert.strictEqual(evaluate(core.countScript('lobbyRow'), doc), 2);
+    assert.throws(() => core.countScript('nope'), /Unknown selector key/);
   });
 
   it('clickScript returns null and clicks nothing when no candidate exists', () => {

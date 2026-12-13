@@ -39,6 +39,21 @@ const SELECTORS = {
   voiceLevel: ['[data-tid="voice-level-stream-outline"]'],
   videoDisabled: ['[data-cid="stage-video-disabled"]'],
   self: ['[data-tid="calling-myself-video"]', '[data-tid="myself-video"]', '[data-tid="calling-myself-video-container"]'],
+  // People button and roster pane, checked with anonymous guests waiting on
+  // 2026-12-13. The button shows the number of people in the call, or the
+  // lobby badge in its place while someone waits.
+  rosterButton: ['#roster-button'],
+  rosterOpen: ['#roster-button[aria-expanded="true"]'],
+  rosterCount: ['#roster-button [data-tid="roster-button-tile"]'],
+  lobbyBadge: ['#roster-button [data-tid="roster-button-badge"]'],
+  // "Waiting in the lobby" banner and the popup that names the newest arrival.
+  lobbyNotice: ['[data-tid="ufd_lobby"]', '[data-tid="lobby-popup"]'],
+  lobbyPopupName: ['[data-tid^="participants-in-lobby: "]'],
+  // Roster pane rows of people waiting. The data-tid ends with the name.
+  lobbyRow: ['[data-tid^="participantsInLobby-"]'],
+  admitButton: ['[data-tid^="participantsInLobby-"] button[aria-label="Admit participant in lobby"]'],
+  // Confirm dialog "Admit this unverified ..." shown for anonymous guests.
+  admitUnverified: ['[data-tid="admit-suspected-admit-button"]'],
 };
 
 // data-state values of the toolbar buttons that mean off (mic, camera) or on
@@ -201,6 +216,46 @@ function readGuestScreen(root, sharing) {
   return null;
 }
 
+function count(text) {
+  const n = Number.parseInt(clean(text), 10);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+// Elements matching key that are not inside another match, so a row whose
+// children reuse the data-tid prefix counts once.
+function outermost(root, key) {
+  const found = all(root, key);
+  const set = new Set(found);
+  return found.filter((el) => {
+    for (let p = el.parentElement; p && p !== root; p = p.parentElement) if (set.has(p)) return false;
+    return true;
+  });
+}
+
+/**
+ * People waiting in the lobby, as { names, count }. With the roster pane open
+ * every row is read. Otherwise only the popup's newest name is known, and the
+ * count comes from the People button badge. The badge also counts other
+ * activity, so it is used only while the lobby banner or popup shows.
+ */
+function readLobby(root) {
+  const rows = outermost(root, 'lobbyRow');
+  if (rows.length > 0) {
+    const names = rows.map((row) => clean(row.getAttribute?.('data-tid')).slice('participantsInLobby-'.length)).filter(Boolean);
+    return { names, count: rows.length };
+  }
+  const names = all(root, 'lobbyPopupName')
+    .map((el) => clean(el.getAttribute?.('data-tid')).slice('participants-in-lobby: '.length))
+    .filter(Boolean);
+  if (names.length === 0 && !first(root, 'lobbyNotice')) return { names: [], count: 0 };
+  return { names, count: Math.max(count(first(root, 'lobbyBadge')?.textContent) ?? 0, names.length, 1) };
+}
+
+/** Number of people in the call from the People button, or null while the lobby badge replaces it. */
+function readPeople(root) {
+  return count(first(root, 'rosterCount')?.textContent);
+}
+
 function inCall(root) {
   return first(root, 'leaveButton') !== null;
 }
@@ -266,8 +321,17 @@ function presentScript(key) {
   return `${JSON.stringify(SELECTORS[key])}.some((s) => document.querySelector(s) !== null)`;
 }
 
+/** Source of an expression that counts the elements matching key. */
+function countScript(key) {
+  if (!SELECTORS[key]) throw new Error(`Unknown selector key: ${key}`);
+  return `new Set(${JSON.stringify(SELECTORS[key])}.flatMap((s) => [...document.querySelectorAll(s)])).size`;
+}
+
 module.exports = {
   SELECTORS,
+  readLobby,
+  readPeople,
+  countScript,
   readTiles,
   holdTiles,
   TILE_HOLD_MS,

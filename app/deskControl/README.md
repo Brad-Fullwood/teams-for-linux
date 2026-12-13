@@ -17,16 +17,22 @@ plain text, `mute on`. Actions run one at a time, and `state` answers at once.
 
 | Command | Reply on success |
 |---|---|
-| `state` | `{ok, in_call, muted, camera, sharing, guest_screen: {name} or null, participants: [{name, video, speaking, hand}]}` |
+| `state` | `{ok, in_call, muted, camera, sharing, guest_screen: {name} or null, participants: [{name, video, speaking, hand}], lobby: [name], lobby_count, people}` |
 | `join <meeting url or calendar event id>` | `{ok, changed, in_call: true}` after Join now is pressed and the call connects |
 | `share on\|off` | `{ok, changed, sharing}` |
 | `mute on\|off` | `{ok, changed, muted}` |
 | `camera on\|off` | `{ok, changed, camera}` |
 | `leave` | `{ok, changed, in_call: false}` |
+| `admit` | `{ok, changed, admitted: n}` after everyone in the lobby is admitted |
 
 A failure is `{"ok": false, "error": "..."}`. `muted` is null when the microphone state is not known.
 `participants` lists the remote tiles Teams draws on its stage, not the whole roster. A command that asks
 for the current state replies `changed: false` without clicking.
+
+`lobby_count` is how many people wait in the lobby. `lobby` names them as far as Teams shows names without
+the People pane: the newest arrival from the lobby popup, or every row while the pane is open. `people` is
+the number on the People button (everyone in the call, the user included). Teams puts the lobby badge in
+its place while someone waits, so `people` is null then. A failed `admit` also returns `admitted`.
 
 By hand: `echo state | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/teams-for-linux/desk-control.sock`.
 The work-assistant client is `scripts/teams_desk.py`.
@@ -41,6 +47,10 @@ The work-assistant client is `scripts/teams_desk.py`.
   start reaches `getDisplayMedia` and, with WebRTCPipeWireCapturer, the xdg portal picker. The Teams
   keyboard shortcuts were checked and not used: input events go to the focused page and the desk keeps the
   Teams window hidden or on another screen.
+- `admit` opens the People pane if it is closed, presses each lobby row's Admit button, confirms the
+  "Admit this unverified" dialog Teams shows for anonymous guests, and closes the pane again. A hidden
+  window draws no frames, so the pane mounts but stays blank: `webContents.capturePage()` before each check
+  draws one frame without showing the window.
 - `join` first waits up to 75 seconds for the signed-in app to load. A link opened before that lands on the
   anonymous join page.
 - `join` takes a meetup-join URL that matches `meetupJoinRegEx`, or a calendar event id that it looks up
