@@ -221,6 +221,18 @@ describe('DeskControlService join', () => {
 });
 
 describe('DeskControlService command order', () => {
+  it('answers state while another command is still waiting', async () => {
+    const { service } = makeService({ page: () => false });
+    let joinDone = false;
+    const join = service.handle('join', MEETING_URL).then(() => {
+      joinDone = true;
+    });
+    const reply = await service.handle('state');
+    assert.strictEqual(reply.ok, true);
+    assert.strictEqual(joinDone, false);
+    await join;
+  });
+
   it('runs two commands started together one after the other', async () => {
     const order = [];
     const page = (code, state) => {

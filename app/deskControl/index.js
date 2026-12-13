@@ -130,8 +130,12 @@ class DeskControlService {
     this.#socket = null;
   }
 
-  /** One command at a time, so two desk keys cannot interleave clicks. */
+  /**
+   * One action at a time, so two desk keys cannot interleave clicks. state only
+   * reads, so it answers at once while a join or the share picker is waiting.
+   */
   handle(cmd, arg = '') {
+    if (cmd === 'state') return this.#dispatch(cmd, '');
     const run = this.#queue.then(() => this.#dispatch(cmd, String(arg).trim()));
     this.#queue = run.catch(() => {});
     return run;

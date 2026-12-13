@@ -13,7 +13,7 @@ loopback HTTP because any web page in a browser can reach a loopback port. A soc
 instance is removed at start, a live one is left alone and the service does not start.
 
 One request per line, one JSON reply per line. A request is JSON, `{"cmd": "mute", "arg": "on"}`, or
-plain text, `mute on`. Commands run one at a time.
+plain text, `mute on`. Actions run one at a time, and `state` answers at once.
 
 | Command | Reply on success |
 |---|---|
