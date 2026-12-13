@@ -41,6 +41,8 @@ The work-assistant client is `scripts/teams_desk.py`.
   start reaches `getDisplayMedia` and, with WebRTCPipeWireCapturer, the xdg portal picker. The Teams
   keyboard shortcuts were checked and not used: input events go to the focused page and the desk keeps the
   Teams window hidden or on another screen.
+- `join` first waits up to 30 seconds for the signed-in app to load. A link opened before that lands on the
+  anonymous join page.
 - `join` takes a meetup-join URL that matches `meetupJoinRegEx`, or a calendar event id that it looks up
   with Graph (`/me/events/{id}?$select=onlineMeeting`). It navigates inside the Teams page without showing
   the window, waits for the pre-join screen and presses Join now.

@@ -24,6 +24,8 @@ const SELECTORS = {
   leaveButton: ['[data-tid="hangup-main-btn"]', '#hangup-button'],
   // Share tray item that starts getDisplayMedia ("Share a screen, window, or tab").
   shareScreenItem: ['[data-tid="share-screen-window-or-tab"]'],
+  // Account picture in the title bar, drawn once the signed-in app has loaded.
+  signedIn: ['[data-tid="me-control-avatar-trigger"]'],
   // Signed-in prejoin screen.
   prejoinJoinButton: ['[data-tid="prejoin-join-button"]'],
   // Stage tiles.

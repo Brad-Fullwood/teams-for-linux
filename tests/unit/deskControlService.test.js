@@ -10,7 +10,7 @@ const { EventEmitter } = require('node:events');
 const { DeskControlService } = require('../../app/deskControl/index');
 const popups = require('../../app/deskControl/videoStripWindow');
 
-const TIMEOUTS = { toggle: 200, tray: 200, shareStart: 200, shareStop: 200, leave: 200, prejoin: 200, joined: 200 };
+const TIMEOUTS = { toggle: 200, tray: 200, shareStart: 200, shareStop: 200, leave: 200, signedIn: 200, prejoin: 200, joined: 200 };
 const MEETING_URL = 'https://teams.microsoft.com/l/meetup-join/abc';
 
 function makeConfig(extra = {}) {
@@ -205,6 +205,18 @@ describe('DeskControlService join', () => {
     const reply = await service.handle('join', MEETING_URL);
     assert.deepStrictEqual(reply, { ok: true, changed: true, in_call: true });
     assert.ok(state.assignedTo.startsWith('https://teams.microsoft.com/l/meetup-join/'), state.assignedTo);
+  });
+
+  it('does not open the link before the signed-in app has loaded', async () => {
+    let opened = false;
+    const page = (code) => {
+      if (code.includes('location.assign')) opened = true;
+      return false;
+    };
+    const { service } = makeService({ page });
+    const reply = await service.handle('join', MEETING_URL);
+    assert.deepStrictEqual(reply, { ok: false, error: 'Teams is still loading or is signed out' });
+    assert.strictEqual(opened, false);
   });
 });
 

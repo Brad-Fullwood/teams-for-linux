@@ -42,6 +42,7 @@ const TIMEOUTS = {
   shareStart: 20000,
   shareStop: 5000,
   leave: 10000,
+  signedIn: 30000,
   prejoin: 60000,
   joined: 30000,
 };
@@ -263,6 +264,10 @@ class DeskControlService {
     const url = await this.resolveJoinUrl(arg);
     const contents = this.#getWebContents();
     if (!contents || contents.isDestroyed?.()) throw new Error('Teams window is not available');
+    // A link opened before sign-in finishes (about 23 seconds after the app
+    // starts) lands on the anonymous join page, which ignores later navigation.
+    const signedIn = await this.#waitFor(() => this.#run(presentScript('signedIn')).catch(() => false), this.#timeouts.signedIn);
+    if (!signedIn) return { ok: false, error: 'Teams is still loading or is signed out' };
     // Same in-app navigation as Menus.joinMeetingWithUrl, without showing or
     // focusing the window and without an error dialog: the desk reports errors.
     const parsed = new URL(url);
