@@ -1,7 +1,8 @@
 # Desk control
 
 A local channel that lets a presenting desk run a meeting without the Teams window, and a
-"Teams video strip" window that shows the remote participants' video. Off by default:
+"Teams video strip" window that shows the remote participants' video and a "Teams guest screen" window that
+shows a screen another participant shares. Off by default:
 `deskControl.enabled` in config.json, restart to apply.
 
 ## Channel
@@ -16,7 +17,7 @@ plain text, `mute on`. Commands run one at a time.
 
 | Command | Reply on success |
 |---|---|
-| `state` | `{ok, in_call, muted, camera, sharing, participants: [{name, video, speaking, hand}]}` |
+| `state` | `{ok, in_call, muted, camera, sharing, guest_screen: {name} or null, participants: [{name, video, speaking, hand}]}` |
 | `join <meeting url or calendar event id>` | `{ok, changed, in_call: true}` after Join now is pressed and the call connects |
 | `share on\|off` | `{ok, changed, sharing}` |
 | `mute on\|off` | `{ok, changed, muted}` |
@@ -43,9 +44,10 @@ The work-assistant client is `scripts/teams_desk.py`.
 - `join` takes a meetup-join URL that matches `meetupJoinRegEx`, or a calendar event id that it looks up
   with Graph (`/me/events/{id}?$select=onlineMeeting`). It navigates inside the Teams page without showing
   the window, waits for the pre-join screen and presses Join now.
-- `app/browser/tools/deskControl.js` opens the strip as a same-origin popup, because a MediaStream cannot
-  be handed to a window the main process creates. `videoStripWindow.js` lets that popup through
-  `onNewWindow` (frame name random per launch) and makes it frameless with the fixed title.
+- `app/browser/tools/deskControl.js` opens both windows as same-origin popups, because a MediaStream cannot
+  be handed to a window the main process creates. `videoStripWindow.js` lets those popups
+  through `onNewWindow` (frame names random per launch) and makes them frameless with fixed titles. The guest
+  screen opens when a share starts and closes when it ends.
 - Every Teams selector is in `SELECTORS` in `app/browser/tools/deskControlCore.js`. Fix a changed
   attribute there.
 

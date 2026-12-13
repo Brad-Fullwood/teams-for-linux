@@ -180,6 +180,17 @@ describe('deskControlCore readTiles', () => {
     assert.deepStrictEqual(core.readTiles(root).map((t) => t.name), ['Plato']);
   });
 
+  it('returns a guest screen with its media and the name of the person sharing', () => {
+    const srcObject = { getVideoTracks: () => [{ readyState: 'live', enabled: true }] };
+    const share = () => withSrcObject(tid('calling-stream', { attrs: { 'data-type': 'screen-sharing' } }).append(el('video')), srcObject);
+    const root = el('div').append(tile('Ada', share()), tile('Plato'));
+    assert.deepStrictEqual(core.readGuestScreen(root, false), { name: 'Ada', media: { kind: 'stream', stream: srcObject } });
+    assert.strictEqual(core.readGuestScreen(root, true), null, 'the preview of your own share is not a guest screen');
+    const unnamed = el('div').append(el('div').append(share()), tile('Ada'), tile('Plato'));
+    assert.strictEqual(core.readGuestScreen(unnamed, false).name, '');
+    assert.strictEqual(core.readGuestScreen(el('div').append(tile('Ada', liveStream())), false), null);
+  });
+
   it('reports video and a stream when a live track is playing', () => {
     const srcObject = { getVideoTracks: () => [{ readyState: 'live', enabled: true }] };
     const root = el('div').append(tile('Ada', withSrcObject(liveStream(), srcObject)));

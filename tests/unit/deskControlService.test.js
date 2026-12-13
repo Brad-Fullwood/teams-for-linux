@@ -8,7 +8,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 
 const { DeskControlService } = require('../../app/deskControl/index');
-const videoStrip = require('../../app/deskControl/videoStripWindow');
+const popups = require('../../app/deskControl/videoStripWindow');
 
 const TIMEOUTS = { toggle: 200, tray: 200, shareStart: 200, shareStop: 200, leave: 200, prejoin: 200, joined: 200 };
 const MEETING_URL = 'https://teams.microsoft.com/l/meetup-join/abc';
@@ -74,6 +74,7 @@ describe('DeskControlService state', () => {
       muted: null,
       camera: false,
       sharing: false,
+      guest_screen: null,
       participants: [],
     });
   });
@@ -273,6 +274,7 @@ describe('DeskControlService start', () => {
       );
       const state = service.state();
       assert.strictEqual(state.in_call, true);
+      assert.strictEqual(state.guest_screen, null);
       assert.deepStrictEqual(state.participants, [{ name: 'Ada', video: true, speaking: false, hand: true }]);
     } finally {
       await service.stop();
@@ -307,20 +309,23 @@ describe('DeskControlService start', () => {
   });
 });
 
-describe('desk control video strip window', () => {
+describe('desk control popup windows', () => {
   const config = { deskControl: { enabled: true } };
-  const details = { url: 'about:blank', frameName: videoStrip.STRIP_FRAME_NAME };
+  const titles = [[popups.STRIP_FRAME_NAME, 'Teams video strip'], [popups.SCREEN_FRAME_NAME, 'Teams guest screen']];
 
-  it('recognises the strip popup only when desk control is enabled', () => {
-    assert.strictEqual(videoStrip.isVideoStripRequest(details, config), true);
-    assert.strictEqual(videoStrip.isVideoStripRequest(details, { deskControl: { enabled: false } }), false);
-    assert.strictEqual(videoStrip.isVideoStripRequest({ ...details, url: 'https://x' }, config), false);
-    assert.strictEqual(videoStrip.isVideoStripRequest({ ...details, frameName: 'other' }, config), false);
-  });
+  for (const [frameName, title] of titles) {
+    const details = { url: 'about:blank', frameName };
 
-  it('opens the strip frameless with the strip title', () => {
-    const options = videoStrip.videoStripResponse().overrideBrowserWindowOptions;
-    assert.strictEqual(options.frame, false);
-    assert.strictEqual(options.title, 'Teams video strip');
-  });
+    it(`recognises "${title}" only when desk control is enabled`, () => {
+      assert.strictEqual(popups.isDeskPopupRequest(details, config), true);
+      assert.strictEqual(popups.isDeskPopupRequest(details, { deskControl: { enabled: false } }), false);
+      assert.strictEqual(popups.isDeskPopupRequest({ ...details, url: 'https://x' }, config), false);
+      assert.strictEqual(popups.isDeskPopupRequest({ ...details, frameName: 'other' }, config), false);
+    });
+
+    it(`opens "${title}" frameless and unfocused`, () => {
+      const options = popups.deskPopupResponse(details).overrideBrowserWindowOptions;
+      assert.deepStrictEqual([options.frame, options.show, options.title], [false, false, title]);
+    });
+  }
 });

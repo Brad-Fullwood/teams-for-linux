@@ -3,7 +3,7 @@
  * without the Teams window (deskControl.enabled, off by default).
  *
  * Commands (socketServer.js has the wire format):
- *   state                      {in_call, muted, camera, sharing, participants}
+ *   state                      {in_call, muted, camera, sharing, guest_screen, participants}
  *   join <meeting url|event id> opens the meeting and presses Join now
  *   share on|off               starts the screen share through getDisplayMedia,
  *                              so the xdg portal picker answers, or stops it
@@ -67,6 +67,7 @@ function sanitiseSnapshot(snapshot) {
     muted: flag(snapshot.muted),
     camera: flag(snapshot.camera),
     sharing: flag(snapshot.sharing),
+    guest_screen: typeof snapshot.guest_screen?.name === 'string' ? { name: snapshot.guest_screen.name.slice(0, MAX_NAME) } : null,
     participants,
   };
 }
@@ -169,6 +170,7 @@ class DeskControlService {
       muted: inCall ? (snap.muted ?? observedMuted) : null,
       camera: inCall ? (snap.camera ?? observed.cameraEnabled === true) : false,
       sharing: inCall ? (snap.sharing ?? observed.screenSharing === true) : false,
+      guest_screen: inCall ? (snap.guest_screen ?? null) : null,
       participants: inCall ? this.#snapshot.participants : [],
     };
   }

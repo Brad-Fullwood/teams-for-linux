@@ -8,15 +8,19 @@
  * 2. keeps the "Teams video strip" window open while a call runs: a
  *    same-origin popup that mirrors each remote participant's video, or their
  *    initials when the camera is off, with the name under it.
+ * 3. opens the "Teams guest screen" window while another participant shares
+ *    their screen, and closes it when they stop.
  *
- * The strip is a window.open popup from the Teams page, as the Document
+ * Both are window.open popups from the Teams page, as the Document
  * Picture-in-Picture tool does, because a MediaStream cannot cross into a
- * window the main process creates. Its frame name is random per launch and
- * comes in as config.deskVideoStripFrameName, so the main process can tell
- * it apart (app/deskControl/videoStripWindow.js). It reads the DOM only and
- * clicks nothing. Closing the strip by hand keeps it closed until the next call.
+ * window the main process creates. Their frame names are random per launch and
+ * come in as config.deskVideoStripFrameName and config.deskGuestScreenFrameName,
+ * so the main process can tell them apart (app/deskControl/videoStripWindow.js).
+ * The tool reads the DOM only and clicks nothing. Closing the strip by hand
+ * keeps it closed until the next call, and closing the guest screen keeps it
+ * closed until the next share.
  */
-const { readTiles, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
+const { readTiles, readGuestScreen, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
 
 const LOG_PREFIX = '[DESK_CONTROL]';
 const POLL_MS = 1000;
@@ -33,12 +37,21 @@ html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font-f
 .tile .name { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 4px; background: rgba(0,0,0,.6); color: #fff; font-size: 18px; max-width: calc(100% - 16px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile .hand { position: absolute; right: 8px; top: 8px; font-size: 24px; }
 `;
+const SCREEN_TITLE = 'Teams guest screen';
+const SCREEN_WIDTH = 1920;
+const SCREEN_HEIGHT = 1080;
+const SCREEN_CSS = `
+html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+video { width: 100%; height: 100%; object-fit: contain; display: block; }
+`;
 
 class DeskControl {
 	#config = null;
 	#ipc = null;
 	#strip = null;
 	#dismissed = false;
+	#screen = null;
+	#screenDismissed = false;
 	#lastSnapshot = '';
 	#canvasStreams = new WeakMap();
 
@@ -49,7 +62,10 @@ class DeskControl {
 		}
 		this.#config = config;
 		this.#ipc = ipcRenderer;
-		win.addEventListener?.('pagehide', () => this.#closeStrip());
+		win.addEventListener?.('pagehide', () => {
+			this.#closeStrip();
+			this.#closeScreen();
+		});
 		setInterval(() => this.tick(win), POLL_MS);
 		console.info(`${LOG_PREFIX} Initialized`);
 	}
@@ -59,17 +75,21 @@ class DeskControl {
 			const doc = win.document;
 			const call = inCall(doc);
 			const tiles = call ? readTiles(doc) : [];
-			this.#report(call, call ? toolbarState(doc) : { muted: null, camera: null, sharing: null }, tiles);
+			const toolbar = call ? toolbarState(doc) : { muted: null, camera: null, sharing: null };
+			const screen = call ? readGuestScreen(doc, toolbar.sharing) : null;
+			this.#report(call, toolbar, tiles, screen);
 			this.#syncStrip(win, call, tiles);
+			this.#syncScreen(win, screen);
 		} catch (error) {
 			console.error(`${LOG_PREFIX} Tick failed`, { message: error.message });
 		}
 	}
 
-	#report(call, toolbar, tiles) {
+	#report(call, toolbar, tiles, screen) {
 		const snapshot = {
 			in_call: call,
 			...toolbar,
+			guest_screen: screen ? { name: screen.name } : null,
 			participants: tiles.map(({ name, video, speaking, hand }) => ({ name, video, speaking, hand })),
 		};
 		const json = JSON.stringify(snapshot);
@@ -121,6 +141,60 @@ class DeskControl {
 		if (strip && !strip.window.closed) {
 			strip.window.close();
 			console.info(`${LOG_PREFIX} Video strip closed`);
+		}
+	}
+
+	#syncScreen(win, screen) {
+		if (!screen) {
+			this.#screenDismissed = false;
+			this.#closeScreen();
+			return;
+		}
+		if (!this.#screen && !this.#screenDismissed) this.#openScreen(win);
+		if (!this.#screen) return;
+		const { video } = this.#screen;
+		const stream = this.#mediaStream(screen.media);
+		if (video.srcObject !== stream) {
+			video.srcObject = stream;
+			if (stream) video.play?.().catch(() => {});
+		}
+	}
+
+	#openScreen(win) {
+		const frameName = this.#config.deskGuestScreenFrameName;
+		if (!frameName) return;
+		const popup = win.open('about:blank', frameName, `popup,width=${SCREEN_WIDTH},height=${SCREEN_HEIGHT}`);
+		if (!popup) {
+			console.warn(`${LOG_PREFIX} Guest screen window was not opened`);
+			this.#screenDismissed = true;
+			return;
+		}
+		const doc = popup.document;
+		doc.title = SCREEN_TITLE;
+		const style = doc.createElement('style');
+		style.textContent = SCREEN_CSS;
+		doc.head.appendChild(style);
+		const video = doc.createElement('video');
+		video.autoplay = true;
+		video.muted = true;
+		video.playsInline = true;
+		doc.body.appendChild(video);
+		popup.addEventListener('pagehide', () => {
+			if (this.#screen?.window === popup) {
+				this.#screen = null;
+				this.#screenDismissed = true;
+			}
+		});
+		this.#screen = { window: popup, video };
+		console.info(`${LOG_PREFIX} Guest screen opened`);
+	}
+
+	#closeScreen() {
+		const screen = this.#screen;
+		this.#screen = null;
+		if (screen && !screen.window.closed) {
+			screen.window.close();
+			console.info(`${LOG_PREFIX} Guest screen closed`);
 		}
 	}
 

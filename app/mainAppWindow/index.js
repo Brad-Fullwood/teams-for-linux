@@ -30,10 +30,9 @@ const {
   documentPictureInPictureResponse,
 } = require("./documentPictureInPicture");
 const {
-  STRIP_FRAME_NAME,
-  isVideoStripRequest,
-  videoStripResponse,
-  attachVideoStripWindow,
+  isDeskPopupRequest,
+  deskPopupResponse,
+  attachDeskPopup,
 } = require("../deskControl/videoStripWindow");
 
 const DEFAULT_SCREEN_SHARING_THUMBNAIL_CONFIG = {
@@ -1373,8 +1372,8 @@ function onNewWindow(details) {
   if (isDocumentPictureInPictureRequest(details, config)) {
     return documentPictureInPictureResponse();
   }
-  if (isVideoStripRequest(details, config)) {
-    return videoStripResponse();
+  if (isDeskPopupRequest(details, config)) {
+    return deskPopupResponse(details);
   }
 
   // Breadcrumb for diagnosing which shape of popup the "sign in again"
@@ -1509,9 +1508,7 @@ function addEventHandlers() {
   window.on("page-title-updated", onPageTitleUpdated);
   window.webContents.setWindowOpenHandler(onNewWindow);
   window.webContents.on("did-create-window", (child, details) => {
-    if (config.deskControl?.enabled === true && details?.frameName === STRIP_FRAME_NAME) {
-      attachVideoStripWindow(child);
-    }
+    if (config.deskControl?.enabled === true) attachDeskPopup(child, details);
   });
   window.webContents.session.webRequest.onBeforeRequest(
     { urls: ["https://*/*"] },

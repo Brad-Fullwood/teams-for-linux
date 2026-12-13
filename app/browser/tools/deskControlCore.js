@@ -99,7 +99,14 @@ function liveVideoTrack(stream) {
  */
 function tileMedia(tile) {
   const stream = first(tile, 'stream');
-  if (!stream || stream.getAttribute?.('data-type') === 'screen-sharing') return null;
+  return !stream || isScreenShare(stream) ? null : streamMedia(stream);
+}
+
+function isScreenShare(streamEl) {
+  return streamEl?.getAttribute?.('data-type') === 'screen-sharing';
+}
+
+function streamMedia(stream) {
   const video = stream.querySelector?.('video');
   if (video?.srcObject && liveVideoTrack(video.srcObject)) return { kind: 'stream', stream: video.srcObject };
   const canvas = stream.querySelector?.('canvas');
@@ -126,7 +133,7 @@ function readTiles(root) {
     if (seen.has(tile) || isSelf(tile)) continue;
     seen.add(tile);
     const streamEl = first(tile, 'stream');
-    if (streamEl?.getAttribute?.('data-type') === 'screen-sharing') continue;
+    if (isScreenShare(streamEl)) continue;
     const name = clean(nameEl.textContent) || clean(tile.getAttribute?.('aria-label'));
     if (!name) continue;
     const media = tileMedia(tile);
@@ -139,6 +146,28 @@ function readTiles(root) {
     });
   }
   return tiles;
+}
+
+/**
+ * The screen another participant shares, as { name, media }, or null. Teams
+ * also draws a preview of the user's own share, so the caller passes sharing
+ * from toolbarState and nothing is returned while it is true.
+ */
+function readGuestScreen(root, sharing) {
+  if (sharing === true) return null;
+  for (const streamEl of all(root, 'stream')) {
+    if (!isScreenShare(streamEl)) continue;
+    const media = streamMedia(streamEl);
+    if (!media) continue;
+    let name = '';
+    for (let el = streamEl; el && el !== root && !name; el = el.parentElement) {
+      const names = all(el, 'tileName');
+      if (names.length > 1) break;
+      name = clean(names[0]?.textContent);
+    }
+    return { name, media };
+  }
+  return null;
 }
 
 function inCall(root) {
@@ -209,6 +238,7 @@ function presentScript(key) {
 module.exports = {
   SELECTORS,
   readTiles,
+  readGuestScreen,
   tileMedia,
   isSpeaking,
   inCall,

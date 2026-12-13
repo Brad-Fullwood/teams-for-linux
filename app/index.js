@@ -37,7 +37,7 @@ const PartitionsManager = require("./partitions/manager");
 const ProfilesManager = require("./profilesManager");
 const ProfileViewManager = require("./mainAppWindow/profileViewManager");
 const { PIP_FRAME_NAME } = require("./mainAppWindow/documentPictureInPicture");
-const { STRIP_FRAME_NAME } = require("./deskControl/videoStripWindow");
+const { STRIP_FRAME_NAME, SCREEN_FRAME_NAME } = require("./deskControl/videoStripWindow");
 const { DeskControlService } = require("./deskControl");
 const TeamsControlService = require("./control/teamsControlService");
 const TeamsStateService = require("./control/teamsStateService");
@@ -128,8 +128,9 @@ const config = appConfig.startupConfig;
 config.appPath = path.join(__dirname, app.isPackaged ? "../../" : "");
 // Runtime-only: the per-launch PiP frame name reaches the browser tool through get-config.
 config.documentPictureInPictureFrameName = PIP_FRAME_NAME;
-// Runtime-only: the per-launch video strip frame name for the desk control browser tool.
+// Runtime-only: the per-launch popup frame names for the desk control browser tool.
 config.deskVideoStripFrameName = STRIP_FRAME_NAME;
+config.deskGuestScreenFrameName = SCREEN_FRAME_NAME;
 
 CommandLineManager.addSwitchesAfterConfigLoad(config);
 
