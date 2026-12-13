@@ -1056,6 +1056,26 @@ module.exports = {
         },
         applyMode: "restart",
       },
+      deskControl: {
+        default: {
+          enabled: false,
+          socketPath: "",
+        },
+        describe:
+          "Local control channel for a presenting desk: a unix socket that reports the call state and the participants on stage, and joins, mutes, turns the camera on or off, shares the screen and leaves. Also opens a frameless window titled \"Teams video strip\" that mirrors the remote participants' video during a call. It sends no chat or mail. Off by default.",
+        type: "object",
+        fields: {
+          "enabled": {
+            type: "boolean",
+            describe: "Start the desk control socket and the video strip.",
+          },
+          "socketPath": {
+            type: "string",
+            describe: "Socket path. Empty means $XDG_RUNTIME_DIR/teams-for-linux/desk-control.sock (the system temp folder when XDG_RUNTIME_DIR is not set). The socket is created with mode 0600 in a 0700 folder.",
+          },
+        },
+        applyMode: "restart",
+      },
       liveCaptions: {
         default: {
           enabled: false,

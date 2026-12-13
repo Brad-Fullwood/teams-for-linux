@@ -29,6 +29,12 @@ const {
   isDocumentPictureInPictureRequest,
   documentPictureInPictureResponse,
 } = require("./documentPictureInPicture");
+const {
+  STRIP_FRAME_NAME,
+  isVideoStripRequest,
+  videoStripResponse,
+  attachVideoStripWindow,
+} = require("../deskControl/videoStripWindow");
 
 const DEFAULT_SCREEN_SHARING_THUMBNAIL_CONFIG = {
   enabled: true,
@@ -1367,6 +1373,9 @@ function onNewWindow(details) {
   if (isDocumentPictureInPictureRequest(details, config)) {
     return documentPictureInPictureResponse();
   }
+  if (isVideoStripRequest(details, config)) {
+    return videoStripResponse();
+  }
 
   // Breadcrumb for diagnosing which shape of popup the "sign in again"
   // banner opens (about:blank-then-navigate vs a direct login URL) — the two
@@ -1499,6 +1508,11 @@ function addEventHandlers() {
 
   window.on("page-title-updated", onPageTitleUpdated);
   window.webContents.setWindowOpenHandler(onNewWindow);
+  window.webContents.on("did-create-window", (child, details) => {
+    if (config.deskControl?.enabled === true && details?.frameName === STRIP_FRAME_NAME) {
+      attachVideoStripWindow(child);
+    }
+  });
   window.webContents.session.webRequest.onBeforeRequest(
     { urls: ["https://*/*"] },
     onBeforeRequestHandler

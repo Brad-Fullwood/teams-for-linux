@@ -74,6 +74,9 @@ const allowedChannels = new Set([
 
   // Live captions copied from the meeting window to a local file (liveCaptions.enabled)
   'live-captions-line',
+
+  // Stage tiles and call state for the desk control socket (deskControl.enabled)
+  'desk-control-snapshot',
   
   // Authentication and forms
   'submitForm',

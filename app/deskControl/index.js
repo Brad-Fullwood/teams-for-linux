@@ -253,7 +253,7 @@ class DeskControlService {
     let target = parsed.href;
     try {
       const current = new URL(contents.getURL());
-      if (current.protocol === 'https:' && /(^|\.)teams\.(microsoft|cloud\.microsoft|live)\.com$|(^|\.)teams\.cloud\.microsoft$/.test(current.hostname)) {
+      if (current.protocol === 'https:' && /(^|\.)teams\.(microsoft\.com|live\.com|cloud\.microsoft)$/.test(current.hostname)) {
         target = current.origin + parsed.pathname + parsed.search + parsed.hash;
       }
     } catch {

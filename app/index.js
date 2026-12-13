@@ -37,6 +37,8 @@ const PartitionsManager = require("./partitions/manager");
 const ProfilesManager = require("./profilesManager");
 const ProfileViewManager = require("./mainAppWindow/profileViewManager");
 const { PIP_FRAME_NAME } = require("./mainAppWindow/documentPictureInPicture");
+const { STRIP_FRAME_NAME } = require("./deskControl/videoStripWindow");
+const { DeskControlService } = require("./deskControl");
 const TeamsControlService = require("./control/teamsControlService");
 const TeamsStateService = require("./control/teamsStateService");
 const IdleMonitor = require("./idle/monitor");
@@ -126,6 +128,8 @@ const config = appConfig.startupConfig;
 config.appPath = path.join(__dirname, app.isPackaged ? "../../" : "");
 // Runtime-only: the per-launch PiP frame name reaches the browser tool through get-config.
 config.documentPictureInPictureFrameName = PIP_FRAME_NAME;
+// Runtime-only: the per-launch video strip frame name for the desk control browser tool.
+config.deskVideoStripFrameName = STRIP_FRAME_NAME;
 
 CommandLineManager.addSwitchesAfterConfigLoad(config);
 
@@ -151,6 +155,8 @@ let graphApiClient = null;
 let mcpService = null;
 let sendService = null;
 let liveCaptionsWriter = null;
+let deskControlService = null;
+let deskStateService = null;
 let chatServiceClient = null;
 let teamsStateService = null;
 let teamsControlService = null;
@@ -266,6 +272,8 @@ if (gotTheLock) {
       await sendService.shutdown();
     }
     liveCaptionsWriter?.close();
+    await deskControlService?.stop();
+    deskStateService?.dispose();
   });
   app.on("certificate-error", handleCertificateError);
   app.on("browser-window-focus", handleGlobalShortcutDisabled);
@@ -675,6 +683,27 @@ function initializeGraphApiClient() {
   }
 }
 
+function initializeDeskControl() {
+  if (config.deskControl?.enabled !== true) return;
+  // Reuses the D-Bus control state service when it runs, else starts its own.
+  let stateService = teamsStateService;
+  if (!stateService) {
+    deskStateService = new TeamsStateService(config, { getActiveWebContents: getControlWebContents });
+    deskStateService.initialize();
+    stateService = deskStateService;
+  }
+  deskControlService = new DeskControlService(config, {
+    getWebContents: getControlWebContents,
+    stateService,
+    graphApiClient,
+    ipcMain,
+  });
+  deskControlService.start().catch((error) => {
+    deskControlService = null;
+    console.error("[DESK_CONTROL] Failed to start the control socket", { message: error.message });
+  });
+}
+
 function initializeLiveCaptions() {
   if (config.liveCaptions?.enabled !== true) return;
   try {
@@ -846,6 +875,7 @@ async function handleAppReady() {
     registerGraphApiHandlers(ipcMain, graphApiClient);
     initializeMcpService();
     initializeLiveCaptions();
+    initializeDeskControl();
     if (teamsControlService && config.multiAccount?.enabled) {
       profilesManager.on("switch", () => setImmediate(() => teamsControlService.refreshState()));
     }
