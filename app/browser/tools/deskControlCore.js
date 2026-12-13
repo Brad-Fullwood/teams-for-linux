@@ -29,6 +29,9 @@ const SELECTORS = {
   // Stage tiles.
   tileName: ['[data-tid="calling-stage-item-info-bar-participant-info"]', '[data-tid="participant-info-nametag"]'],
   stream: ['[data-tid="calling-stream"]'],
+  // Tile of a shared screen. It is drawn up to two seconds before its
+  // calling-stream element with data-type="screen-sharing".
+  screenShareTile: ['[data-stream-type="ScreenSharing"]'],
   handRaised: ['[data-tid="raise-hand-stream-outline"]'],
   // Carries data-is-speaking="true" while the participant talks.
   voiceLevel: ['[data-tid="voice-level-stream-outline"]'],
@@ -106,6 +109,10 @@ function isScreenShare(streamEl) {
   return streamEl?.getAttribute?.('data-type') === 'screen-sharing';
 }
 
+function isScreenShareTile(tile) {
+  return SELECTORS.screenShareTile.some((s) => tile.matches?.(s) || tile.querySelector?.(s));
+}
+
 function streamMedia(stream) {
   const video = stream.querySelector?.('video');
   if (video?.srcObject && liveVideoTrack(video.srcObject)) return { kind: 'stream', stream: video.srcObject };
@@ -132,8 +139,7 @@ function readTiles(root) {
     const tile = tileRoot(nameEl, root);
     if (seen.has(tile) || isSelf(tile)) continue;
     seen.add(tile);
-    const streamEl = first(tile, 'stream');
-    if (isScreenShare(streamEl)) continue;
+    if (isScreenShareTile(tile) || isScreenShare(first(tile, 'stream'))) continue;
     const name = clean(nameEl.textContent) || clean(tile.getAttribute?.('aria-label'));
     if (!name) continue;
     const media = tileMedia(tile);
@@ -146,6 +152,29 @@ function readTiles(root) {
     });
   }
   return tiles;
+}
+
+// Teams rebuilds the whole stage when a share starts or stops, and for up to
+// 1.3 seconds (measured 2026-12-13) the DOM has no participant tiles.
+const TILE_HOLD_MS = 3000;
+
+/**
+ * Keeps participants who are off the stage for less than TILE_HOLD_MS, at their
+ * old position. held is the previous return value ([] at call start). Returns
+ * [{ key, seen, tile }].
+ */
+function holdTiles(held, tiles, now) {
+  const counts = new Map();
+  const next = tiles.map((tile) => {
+    const n = counts.get(tile.name) ?? 0;
+    counts.set(tile.name, n + 1);
+    return { key: `${tile.name}#${n}`, seen: now, tile };
+  });
+  const present = new Set(next.map((entry) => entry.key));
+  held.forEach((entry, index) => {
+    if (!present.has(entry.key) && now - entry.seen < TILE_HOLD_MS) next.splice(index, 0, entry);
+  });
+  return next;
 }
 
 /**
@@ -238,6 +267,8 @@ function presentScript(key) {
 module.exports = {
   SELECTORS,
   readTiles,
+  holdTiles,
+  TILE_HOLD_MS,
   readGuestScreen,
   tileMedia,
   isSpeaking,

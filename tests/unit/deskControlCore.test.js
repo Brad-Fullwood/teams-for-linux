@@ -180,6 +180,12 @@ describe('deskControlCore readTiles', () => {
     assert.deepStrictEqual(core.readTiles(root).map((t) => t.name), ['Plato']);
   });
 
+  it('skips a shared screen tile that has no stream element yet', () => {
+    const pending = el('div', { attrs: { 'data-stream-type': 'ScreenSharing' } }).append(tile('Ada'));
+    const root = el('div').append(el('div').append(pending, tile('Ada', liveStream()), tile('Grace')));
+    assert.deepStrictEqual(core.readTiles(root).map((t) => t.name), ['Ada', 'Grace']);
+  });
+
   it('returns a guest screen with its media and the name of the person sharing', () => {
     const srcObject = { getVideoTracks: () => [{ readyState: 'live', enabled: true }] };
     const share = () => withSrcObject(tid('calling-stream', { attrs: { 'data-type': 'screen-sharing' } }).append(el('video')), srcObject);
@@ -214,6 +220,30 @@ describe('deskControlCore readTiles', () => {
     );
     const [ada] = core.readTiles(root);
     assert.strictEqual(ada.video, false);
+  });
+});
+
+describe('deskControlCore holdTiles', () => {
+  const names = (held) => held.map((entry) => entry.tile.name);
+  const t = (name, video = true) => ({ name, video });
+
+  it('keeps the participants while Teams rebuilds the stage, then drops them', () => {
+    const held = core.holdTiles([], [t('Ada'), t('Grace')], 1000);
+    const empty = core.holdTiles(held, [], 2000);
+    assert.deepStrictEqual(names(empty), ['Ada', 'Grace']);
+    assert.deepStrictEqual(names(core.holdTiles(empty, [], 1000 + core.TILE_HOLD_MS)), []);
+  });
+
+  it('keeps a missing participant in place and uses the new reading of the others', () => {
+    const held = core.holdTiles([], [t('Ada'), t('Grace')], 1000);
+    const next = core.holdTiles(held, [t('Grace', false)], 2000);
+    assert.deepStrictEqual(next.map((entry) => entry.tile), [t('Ada'), t('Grace', false)]);
+  });
+
+  it('tells two participants with the same name apart', () => {
+    const held = core.holdTiles([], [t('Ada'), t('Ada')], 1000);
+    assert.deepStrictEqual(names(core.holdTiles(held, [t('Ada')], 2000)), ['Ada', 'Ada']);
+    assert.deepStrictEqual(names(core.holdTiles(held, [t('Ada')], 5000)), ['Ada']);
   });
 });
 

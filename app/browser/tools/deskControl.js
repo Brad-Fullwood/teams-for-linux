@@ -20,7 +20,7 @@
  * keeps it closed until the next call, and closing the guest screen keeps it
  * closed until the next share.
  */
-const { readTiles, readGuestScreen, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
+const { readTiles, holdTiles, readGuestScreen, inCall, toolbarState, initials, stripLayout } = require('./deskControlCore');
 
 const LOG_PREFIX = '[DESK_CONTROL]';
 const POLL_MS = 1000;
@@ -53,6 +53,7 @@ class DeskControl {
 	#screen = null;
 	#screenDismissed = false;
 	#lastSnapshot = '';
+	#held = [];
 	#canvasStreams = new WeakMap();
 
 	init(config, ipcRenderer, win = globalThis) {
@@ -74,7 +75,8 @@ class DeskControl {
 		try {
 			const doc = win.document;
 			const call = inCall(doc);
-			const tiles = call ? readTiles(doc) : [];
+			this.#held = call ? holdTiles(this.#held, readTiles(doc), Date.now()) : [];
+			const tiles = this.#held.map((entry) => entry.tile);
 			const toolbar = call ? toolbarState(doc) : { muted: null, camera: null, sharing: null };
 			const screen = call ? readGuestScreen(doc, toolbar.sharing) : null;
 			this.#report(call, toolbar, tiles, screen);
