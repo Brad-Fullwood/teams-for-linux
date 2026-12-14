@@ -3,13 +3,20 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 
-const { createGate, createHold, DELAY_MS } = require('../../app/screenSharing/stageHold');
+const { createGate, createHold, DELAY_MS, REPEAT_MS } = require('../../app/screenSharing/stageHold');
 
 // A frame that records whether it was closed.
 function frame(timestamp) {
   return {
     timestamp,
     closed: false,
+    format: 'I420',
+    visibleRect: { width: 4, height: 2 },
+    allocationSize: () => 12,
+    copyTo: async (pixels) => {
+      pixels.fill(timestamp % 251);
+      return [{ offset: 0, stride: 4 }];
+    },
     close() {
       this.closed = true;
     },
@@ -181,6 +188,9 @@ function fakeBrowser() {
   return { deps: { MediaStreamTrackProcessor, MediaStreamTrackGenerator, MediaStream, VideoFrame }, captured, source, written, push };
 }
 
+// The frames of the capture itself, without the gate's repeats.
+const passed = (browser) => browser.written.filter((f) => !f.from).map((f) => f.timestamp);
+
 const settle = (ms = DELAY_MS + 100) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('stage hold wrap', () => {
@@ -211,7 +221,7 @@ describe('stage hold wrap', () => {
     const [track] = hold.wrap(browser.captured).getVideoTracks();
     browser.push(frame(1000));
     await settle();
-    assert.deepStrictEqual(browser.written.map((f) => f.timestamp), [1000]);
+    assert.deepStrictEqual(passed(browser), [1000]);
 
     const leaked = frame(2000);
     browser.push(leaked);
@@ -220,13 +230,48 @@ describe('stage hold wrap', () => {
     const hidden = frame(3000);
     browser.push(hidden);
     await settle();
-    assert.deepStrictEqual(browser.written.map((f) => f.timestamp), [1000]);
+    assert.deepStrictEqual(passed(browser), [1000]);
     assert.ok(leaked.closed && hidden.closed);
 
     hold.set(false);
+    // Microseconds, as Chromium counts: 4 s in, later than every repeat of the hold.
+    browser.push(frame(4000000));
+    await settle();
+    assert.deepStrictEqual(passed(browser), [1000, 4000000]);
+    track.stop();
+  });
+
+  it('repeats the last picture during the hold, built from its pixels, so a guest who joins gets a key frame', async () => {
+    const browser = fakeBrowser();
+    const hold = createHold(browser.deps);
+    const [track] = hold.wrap(browser.captured).getVideoTracks();
+    browser.push(frame(1000));
+    await settle();
+    hold.set(true);
+    const before = browser.written.length;
+    await settle(REPEAT_MS * 4 + 100);
+    const repeats = browser.written.slice(before);
+    assert.ok(repeats.length >= 2, `${repeats.length} repeats in ${REPEAT_MS * 4} ms`);
+    for (const repeat of repeats) {
+      // Chromium drops a copy of a captured VideoFrame, only pixels get through.
+      assert.ok(repeat.from instanceof Uint8Array);
+      assert.ok(repeat.from.every((value) => value === 1000 % 251));
+      assert.strictEqual(repeat.closed, true);
+    }
+    const stamps = browser.written.map((f) => f.timestamp);
+    assert.ok(stamps.every((at, i) => i === 0 || at > stamps[i - 1]), stamps.join());
+    track.stop();
+  });
+
+  it('keeps timestamps rising when a captured frame is older than the last repeat', async () => {
+    const browser = fakeBrowser();
+    const hold = createHold(browser.deps);
+    const [track] = hold.wrap(browser.captured).getVideoTracks();
+    browser.push(frame(5000));
     browser.push(frame(4000));
     await settle();
-    assert.deepStrictEqual(browser.written.map((f) => f.timestamp), [1000, 4000]);
+    assert.deepStrictEqual(browser.written.slice(0, 2).map((f) => f.timestamp), [5000, 5001]);
+    assert.ok(browser.written[1].from.every((value) => value === 4000 % 251));
     track.stop();
   });
 

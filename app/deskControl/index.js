@@ -173,6 +173,14 @@ class DeskControlService {
           });
         }
         if (!state.in_call) this.#holdLoaded = false;
+        // A share started in the Teams window got no command that asked the gate.
+        if (state.sharing && !state.gated) {
+          this.#run('globalThis.__tflStageHold?.status()')
+            .then((status) => {
+              this.#gated = status?.gated === true;
+            })
+            .catch(() => {});
+        }
         return { ok: true, ...state };
       }
       case 'mute':

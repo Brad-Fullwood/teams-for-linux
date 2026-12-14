@@ -12,7 +12,7 @@
 // passes each getDisplayMedia stream through wrap(). Tests load it with require.
 (function () {
   const DELAY_MS = 400;
-  const REPEAT_MS = 1000;
+  const REPEAT_MS = 500;
 
   /**
    * The gate itself, without any browser API. push() takes a frame from the
@@ -48,6 +48,26 @@
   }
 
   /**
+   * A frame with the same picture and another timestamp, built from the pixels.
+   * Chromium drops `new VideoFrame(frame, { timestamp })` of a captured frame
+   * between the generator and the encoder without an error. With nothing
+   * reaching the encoder, a guest who joins gets no key frame and no picture
+   * (live test 2026-12-14).
+   */
+  async function restamp(frame, timestamp, VideoFrame) {
+    const pixels = new Uint8Array(frame.allocationSize());
+    const layout = await frame.copyTo(pixels);
+    return new VideoFrame(pixels, {
+      format: frame.format,
+      codedWidth: frame.visibleRect.width,
+      codedHeight: frame.visibleRect.height,
+      timestamp,
+      layout,
+      colorSpace: frame.colorSpace?.toJSON?.(),
+    });
+  }
+
+  /**
    * Returns a stream whose video track is fed through a gate, or the stream
    * itself when the browser lacks the insertable stream classes.
    */
@@ -77,23 +97,34 @@
       last = null;
     };
 
+    // Building a frame from pixels is asynchronous, so frames are written one
+    // after the other to keep their order.
+    let chain = Promise.resolve();
+    const inTurn = (step, skip) => {
+      chain = chain.then(() => (done ? skip?.() : step())).catch(finish);
+    };
+
+    const write = async (frame) => {
+      lastTimestamp = frame.timestamp;
+      lastAt = Date.now();
+      await writer.write(frame);
+      // The sink may or may not close a written frame, close() is safe twice.
+      frame.close();
+    };
+
     const send = (captured) => {
       if (done) {
         captured.close();
         return;
       }
-      let frame = captured;
-      // Repeated frames moved the clock on. Timestamps must keep rising.
-      if (!(frame.timestamp > lastTimestamp)) {
-        frame = new VideoFrame(captured, { timestamp: lastTimestamp + 1 });
+      inTurn(async () => {
+        last?.close();
+        last = captured.clone();
+        // Repeated frames moved the clock on. Timestamps must keep rising.
+        if (captured.timestamp > lastTimestamp) return write(captured);
         captured.close();
-      }
-      last?.close();
-      last = frame.clone();
-      lastTimestamp = frame.timestamp;
-      lastAt = Date.now();
-      // The sink may or may not close a written frame, close() is safe twice.
-      writer.write(frame).then(() => frame.close(), finish);
+        return write(await restamp(last, lastTimestamp + 1, VideoFrame));
+      }, () => captured.close());
     };
 
     const gate = createGate({ emit: send });
@@ -104,10 +135,12 @@
     // joins or changes layout while the picture stands still.
     repeat = setInterval(() => {
       if (done || !last || Date.now() - lastAt < REPEAT_MS) return;
-      lastTimestamp += (Date.now() - lastAt) * 1000;
-      lastAt = Date.now();
-      const copy = new VideoFrame(last, { timestamp: lastTimestamp });
-      writer.write(copy).then(() => copy.close(), finish);
+      inTurn(async () => {
+        // A captured frame may have gone out while this one waited its turn.
+        const idle = Date.now() - lastAt;
+        if (idle < REPEAT_MS) return undefined;
+        return write(await restamp(last, lastTimestamp + idle * 1000, VideoFrame));
+      });
     }, REPEAT_MS);
 
     (async () => {
@@ -174,7 +207,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { createGate, createHold, DELAY_MS, REPEAT_MS };
+    module.exports = { createGate, createHold, restamp, DELAY_MS, REPEAT_MS };
   } else if (!globalThis.__tflStageHold) {
     globalThis.__tflStageHold = createHold();
   }
