@@ -191,6 +191,24 @@ describe('DeskControlService hold', () => {
     assert.strictEqual(scripts.filter((code) => code.includes('createGate')).length, 1);
   });
 
+  it('loads the stage hold once when state is read during a call', async () => {
+    const { page, run } = holdPage();
+    const { service, scripts } = makeService({ page: run, current: { inCall: true } });
+    await service.handle('state');
+    await service.handle('state');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.strictEqual(page.loaded, true);
+    assert.strictEqual(scripts.filter((code) => code.includes('createGate')).length, 1);
+  });
+
+  it('loads nothing while no call is open', async () => {
+    const { page, run } = holdPage();
+    const { service } = makeService({ page: run });
+    await service.handle('state');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.strictEqual(page.loaded, false);
+  });
+
   it('puts the hold back after Teams reloaded its page', async () => {
     const { page, run } = holdPage();
     const { service } = makeService({ page: run });

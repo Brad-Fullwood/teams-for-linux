@@ -96,6 +96,7 @@ class DeskControlService {
   #queue = Promise.resolve();
   #onSnapshot = null;
   #held = false;
+  #holdLoaded = false;
   #gated = false;
   #stageHoldSource = null;
   #timeouts;
@@ -161,8 +162,19 @@ class DeskControlService {
 
   async #dispatch(cmd, arg) {
     switch (cmd) {
-      case 'state':
-        return { ok: true, ...this.state() };
+      case 'state': {
+        const state = this.state();
+        // The desk polls state through a call. Loading the hold here puts every
+        // share of the call behind the gate, also one started in the Teams window.
+        if (state.in_call && !this.#holdLoaded) {
+          this.#holdLoaded = true;
+          this.#stageHold().catch(() => {
+            this.#holdLoaded = false;
+          });
+        }
+        if (!state.in_call) this.#holdLoaded = false;
+        return { ok: true, ...state };
+      }
       case 'mute':
         return this.#toggle(arg, 'muted', 'micButton');
       case 'camera':
