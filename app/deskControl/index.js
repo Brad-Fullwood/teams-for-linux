@@ -306,6 +306,11 @@ class DeskControlService {
 
   async #leave() {
     if (!this.state().in_call) return { ok: true, changed: false, in_call: false };
+    // With a share running, hang up opens a "You're currently sharing" dialog instead of leaving.
+    if (this.state().sharing) {
+      const stopped = await this.#share('off');
+      if (!stopped.ok) return stopped;
+    }
     if (!(await this.#click('leaveButton'))) return { ok: false, error: 'leaveButton not found' };
     const left = await this.#waitFor(() => !this.state().in_call, this.#timeouts.leave);
     return left ? { ok: true, changed: true, in_call: false } : { ok: false, error: 'still in the call' };

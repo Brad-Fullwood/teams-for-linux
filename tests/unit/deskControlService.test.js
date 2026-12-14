@@ -150,6 +150,28 @@ describe('DeskControlService leave', () => {
     const reply = await service.handle('leave');
     assert.deepStrictEqual(reply, { ok: true, changed: true, in_call: false });
   });
+
+  it('stops a running share first, since hang up then only asks to confirm', async () => {
+    const { service, scripts } = makeService({
+      current: { inCall: true, screenSharing: true },
+      page: (code, state) => {
+        if (code.includes('share-button')) {
+          state.screenSharing = false;
+          return '#share-button';
+        }
+        if (code.includes('hangup-main-btn')) {
+          if (!state.screenSharing) state.inCall = false;
+          return '[data-tid="hangup-main-btn"]';
+        }
+        return null;
+      },
+    });
+    const reply = await service.handle('leave');
+    assert.deepStrictEqual(reply, { ok: true, changed: true, in_call: false });
+    const share = scripts.findIndex((code) => code.includes('share-button'));
+    const hangup = scripts.findIndex((code) => code.includes('hangup-main-btn'));
+    assert.ok(share >= 0 && share < hangup);
+  });
 });
 
 describe('DeskControlService hold', () => {
