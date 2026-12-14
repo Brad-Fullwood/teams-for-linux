@@ -92,7 +92,10 @@
       // Either way we end up here with a single captured MediaStream and avoid
       // the double-picker we used to see on Wayland (#2534).
       return originalGetDisplayMedia(constraints)
-        .then((stream) => {
+        .then((captured) => {
+          // The presenting desk's stage hold, present only when desk control
+          // loaded stageHold.js into this page. Teams gets the gated stream.
+          const stream = globalThis.__tflStageHold?.wrap(captured) ?? captured;
           console.debug(`[SCREEN_SHARE_DIAG] Screen sharing started (${stream.getAudioTracks().length}a/${stream.getVideoTracks().length}v)`);
           handleScreenShareStream(stream, "getDisplayMedia");
           return stream;

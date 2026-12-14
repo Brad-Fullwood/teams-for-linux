@@ -84,6 +84,8 @@ describe('DeskControlService state', () => {
       lobby: [],
       lobby_count: 0,
       people: null,
+      held: false,
+      gated: false,
     });
   });
 
@@ -147,6 +149,79 @@ describe('DeskControlService leave', () => {
     const { service } = makeService({ current: { inCall: true }, page: toolbarPage });
     const reply = await service.handle('leave');
     assert.deepStrictEqual(reply, { ok: true, changed: true, in_call: false });
+  });
+});
+
+describe('DeskControlService hold', () => {
+  // A page that has no stage hold until the service loads the script.
+  function holdPage() {
+    const page = { loaded: false, held: false, gated: true, throttling: null };
+    const run = (code) => {
+      if (code === 'Boolean(globalThis.__tflStageHold)') return page.loaded;
+      if (code.includes('createGate')) {
+        page.loaded = true;
+        return null;
+      }
+      const set = code.match(/^globalThis\.__tflStageHold\.set\((true|false)\)$/);
+      if (set) {
+        page.held = set[1] === 'true';
+        return { held: page.held, gated: page.gated };
+      }
+      return null;
+    };
+    return { page, run };
+  }
+
+  it('rejects a value that is not on or off', async () => {
+    const { service } = makeService();
+    assert.deepStrictEqual(await service.handle('hold', 'maybe'), { ok: false, error: 'argument must be on or off' });
+  });
+
+  it('loads the stage hold into the page once, sets it and reports it in state', async () => {
+    const { page, run } = holdPage();
+    const { service, scripts, contents } = makeService({ page: run });
+    contents.setBackgroundThrottling = (allowed) => {
+      page.throttling = allowed;
+    };
+    assert.strictEqual(service.state().held, false);
+    assert.deepStrictEqual(await service.handle('hold', 'on'), { ok: true, held: true, gated: true });
+    assert.strictEqual(page.throttling, false);
+    assert.strictEqual(service.state().held, true);
+    assert.deepStrictEqual(await service.handle('hold', 'off'), { ok: true, held: false, gated: true });
+    assert.strictEqual(scripts.filter((code) => code.includes('createGate')).length, 1);
+  });
+
+  it('puts the hold back after Teams reloaded its page', async () => {
+    const { page, run } = holdPage();
+    const { service } = makeService({ page: run });
+    await service.handle('hold', 'on');
+    page.loaded = false;
+    page.held = false;
+    await service.handle('hold', 'on');
+    assert.strictEqual(page.loaded && page.held, true);
+  });
+
+  it('reports a share that does not pass through the gate', async () => {
+    const { page, run } = holdPage();
+    page.gated = false;
+    const { service } = makeService({ page: run });
+    assert.deepStrictEqual(await service.handle('hold', 'on'), { ok: true, held: true, gated: false });
+  });
+
+  it('does not wait behind a running command', async () => {
+    const { run } = holdPage();
+    let release;
+    const slow = new Promise((resolve) => {
+      release = resolve;
+    });
+    const { service } = makeService({
+      current: { inCall: true, microphoneControlState: 'unmuted' },
+      page: (code) => (code.includes('microphone-button') ? slow : run(code)),
+    });
+    const mute = service.handle('mute', 'on');
+    assert.deepStrictEqual(await service.handle('hold', 'on'), { ok: true, held: true, gated: true });
+    release(null);
+    await mute;
   });
 });
 

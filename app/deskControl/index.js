@@ -11,6 +11,7 @@
  *   mute on|off, camera on|off
  *   leave
  *   admit                      admits everyone waiting in the lobby
+ *   hold on|off                freezes the outgoing share on its last frame, or releases it
  * It sends no chat or mail and is separate from the read-only MCP.
  *
  * State comes from two places. TeamsStateService (app/control) gives mute,
@@ -28,6 +29,7 @@
  * app/browser/tools/deskControlCore.js.
  */
 
+const fs = require('node:fs');
 const os = require('node:os');
 const { isTeamsHost } = require('../helpers/teamsHosts');
 const path = require('node:path');
@@ -93,6 +95,9 @@ class DeskControlService {
   #socket = null;
   #queue = Promise.resolve();
   #onSnapshot = null;
+  #held = false;
+  #gated = false;
+  #stageHoldSource = null;
   #timeouts;
   #pollMs;
 
@@ -146,6 +151,9 @@ class DeskControlService {
    */
   handle(cmd, arg = '') {
     if (cmd === 'state') return this.#dispatch(cmd, '');
+    // A hold has to beat the frames of a workspace change, so it does not wait
+    // behind a join or an admit.
+    if (cmd === 'hold') return this.#dispatch(cmd, String(arg).trim());
     const run = this.#queue.then(() => this.#dispatch(cmd, String(arg).trim()));
     this.#queue = run.catch(() => {});
     return run;
@@ -167,6 +175,8 @@ class DeskControlService {
         return this.#join(arg);
       case 'admit':
         return this.#admit();
+      case 'hold':
+        return this.#hold(arg);
       default:
         return { ok: false, error: `unknown command: ${cmd}` };
     }
@@ -192,7 +202,38 @@ class DeskControlService {
       lobby: inCall ? (snap.lobby ?? []) : [],
       lobby_count: inCall ? (snap.lobby_count ?? 0) : 0,
       people: inCall ? (snap.people ?? null) : null,
+      held: this.#held,
+      gated: inCall && (snap.sharing ?? observed.screenSharing === true) ? this.#gated : false,
     };
+  }
+
+  /**
+   * Loads the stage hold into the Teams page when it is not there (first use,
+   * or after Teams reloaded) and keeps timers running at full rate while the
+   * Teams window is hidden, because the gate releases frames on a timer.
+   */
+  async #stageHold(call) {
+    const contents = this.#getWebContents();
+    contents?.setBackgroundThrottling?.(false);
+    if (!(await this.#run('Boolean(globalThis.__tflStageHold)'))) {
+      this.#stageHoldSource ??= fs.readFileSync(path.join(__dirname, '..', 'screenSharing', 'stageHold.js'), 'utf8');
+      await this.#run(this.#stageHoldSource);
+      if (this.#held) await this.#run('globalThis.__tflStageHold.set(true)');
+    }
+    return call ? this.#run(`globalThis.__tflStageHold.${call}`) : null;
+  }
+
+  /**
+   * hold on keeps the call on the last frame of the share, hold off lets the
+   * capture through again. gated says whether a running share passes through
+   * the gate. The desk covers the stage itself when it does not.
+   */
+  async #hold(arg) {
+    if (!ON_OFF.has(arg)) return { ok: false, error: 'argument must be on or off' };
+    this.#held = arg === 'on';
+    const status = await this.#stageHold(`set(${this.#held})`);
+    this.#gated = status?.gated === true;
+    return { ok: true, held: status?.held === true, gated: this.#gated };
   }
 
   async #run(code) {
@@ -234,11 +275,15 @@ class DeskControlService {
     if (before.sharing === wanted) return { ok: true, changed: false, sharing: wanted };
 
     if (wanted) {
+      await this.#stageHold();
       if (!(await this.#click('shareButton'))) return { ok: false, error: 'shareButton not found' };
       const tray = await this.#waitFor(() => this.#run(presentScript('shareScreenItem')), this.#timeouts.tray);
       if (!tray || !(await this.#click('shareScreenItem'))) return { ok: false, error: 'share tray screen item not found' };
       const started = await this.#waitFor(() => this.state().sharing, this.#timeouts.shareStart);
-      return started ? { ok: true, changed: true, sharing: true } : { ok: false, error: 'share did not start' };
+      if (!started) return { ok: false, error: 'share did not start' };
+      const status = await this.#stageHold('status()');
+      this.#gated = status?.gated === true;
+      return { ok: true, changed: true, sharing: true, gated: this.#gated };
     }
 
     // Teams has no separate stop control: the share button stops a running share.
