@@ -8,6 +8,7 @@ const { registerMailTools } = require('./tools/mail');
 const { registerTriageTools } = require('./tools/triage');
 const { registerFileTools } = require('./tools/files');
 const { registerCalendarTools } = require('./tools/calendar');
+const { registerListTools } = require('./tools/lists');
 
 const SERVER_NAME = 'teams-for-linux';
 const MCP_PATH = '/mcp';
@@ -25,6 +26,7 @@ class McpService {
   #graphApiClient = null;
   #chatServiceClient = null;
   #transcriptClient = null;
+  #listItemClient = null;
   #httpServer = null;
 
   constructor(config = {}) {
@@ -41,8 +43,9 @@ class McpService {
    * @param {object} graphApiClient - Initialized GraphApiClient (read methods only are used)
    * @param {object} chatServiceClient - Initialized ChatServiceClient for Teams conversations
    * @param {object} [transcriptClient] - Initialized TranscriptClient for meeting recordings
+   * @param {object} [listItemClient] - Initialized ListItemClient for SharePoint list items
    */
-  async initialize(graphApiClient, chatServiceClient, transcriptClient = null) {
+  async initialize(graphApiClient, chatServiceClient, transcriptClient = null, listItemClient = null) {
     if (!this.isEnabled()) return;
     if (!graphApiClient) {
       logger.warn('[MCP] graphApi.enabled is false; MCP server not started');
@@ -52,6 +55,7 @@ class McpService {
     this.#graphApiClient = graphApiClient;
     this.#chatServiceClient = chatServiceClient;
     this.#transcriptClient = transcriptClient;
+    this.#listItemClient = listItemClient;
     const port = Number(this.#config.port) || 3040;
 
     this.#httpServer = http.createServer((req, res) => {
@@ -97,6 +101,7 @@ class McpService {
     registerMailTools(server, this.#graphApiClient);
     registerFileTools(server, this.#graphApiClient);
     registerCalendarTools(server, this.#graphApiClient);
+    registerListTools(server, this.#listItemClient);
     registerTriageTools(server, this.#graphApiClient, this.#chatServiceClient);
     return server;
   }

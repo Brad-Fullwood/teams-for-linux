@@ -1,7 +1,7 @@
 const logger = require('electron-log');
+const { SharePointTokens } = require('../sharePoint/token');
 
 const REQUEST_TIMEOUT_MS = 60000;
-const TOKEN_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
 const RECORDING_TYPE = 'RichText/Media_CallRecording';
 const MAX_MESSAGE_PAGES = 3;
 
@@ -15,10 +15,9 @@ const MAX_MESSAGE_PAGES = 3;
  * client's auth provider, like the Graph token. Every call is a GET.
  */
 class TranscriptClient {
-  #mainWindow = null;
   #graph;
   #chat;
-  #spTokens = new Map(); // origin -> { token, expiry }
+  #spTokens = new SharePointTokens();
 
   constructor({ graphApiClient, chatServiceClient }) {
     this.#graph = graphApiClient;
@@ -26,7 +25,7 @@ class TranscriptClient {
   }
 
   initialize(mainWindow) {
-    this.#mainWindow = mainWindow;
+    this.#spTokens.initialize(mainWindow);
   }
 
   /** Recording links posted in a meeting chat, newest first, de-duplicated. */
@@ -69,30 +68,9 @@ class TranscriptClient {
     return { success: true, data: { siteUrl, driveId, itemId: item.id, name: item.name } };
   }
 
-  async #acquireSharePointToken(origin) {
-    const cached = this.#spTokens.get(origin);
-    if (cached && cached.expiry - Date.now() > TOKEN_EXPIRY_BUFFER_MS) return { success: true, token: cached.token };
-    if (!this.#mainWindow?.webContents) return { success: false, error: 'Main window not initialized' };
-    try {
-      const result = await this.#mainWindow.webContents.executeJavaScript(`
-        (async () => {
-          const handler = window.teamsForLinuxReactHandler;
-          if (!handler?.acquireToken) return { success: false, error: 'ReactHandler not available' };
-          return await handler.acquireToken(${JSON.stringify(origin)}, {});
-        })()
-      `);
-      if (!result?.success || !result.token) return { success: false, error: result?.error || 'Failed to acquire SharePoint token' };
-      const expiry = result.expiry ? new Date(result.expiry).getTime() : Date.now() + 30 * 60 * 1000;
-      this.#spTokens.set(origin, { token: result.token, expiry });
-      return { success: true, token: result.token };
-    } catch (error) {
-      return { success: false, error: error.message };
-    }
-  }
-
   async #spGet(siteUrl, path) {
     const origin = new URL(siteUrl).origin;
-    const auth = await this.#acquireSharePointToken(origin);
+    const auth = await this.#spTokens.get(origin);
     if (!auth.success) return auth;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
