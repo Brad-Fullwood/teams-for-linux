@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const TOOLS = new Set(['teams_send_message', 'mail_send_reply', 'mail_create_draft']);
+const TOOLS = new Set(['teams_send_message', 'mail_send_reply', 'mail_create_draft', 'sharepoint_post_comment']);
 const WORK_ASSISTANT = path.join(os.homedir(), 'Projects', 'Personal', 'work-assistant');
 /** mail_create_draft attaches files from these folders only, compared after symlinks are resolved. */
 const ATTACHMENT_ROOTS = [path.join(WORK_ASSISTANT, 'attachments'), path.join(WORK_ASSISTANT, 'tmp')];
