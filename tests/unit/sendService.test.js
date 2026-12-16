@@ -255,6 +255,7 @@ describe('SendService', () => {
 			senders: {
 				teams: async (r) => { sent.push(['teams', r.target]); return { status: 200, id: '42' }; },
 				mail: async (r) => { sent.push(['mail', r.target]); return { status: 200 }; },
+				comment: async (r) => { sent.push(['comment', r.target]); return { status: 200, id: '5' }; },
 			},
 		});
 		await service.initialize();
@@ -279,6 +280,19 @@ describe('SendService', () => {
 		const mail = signed({ tool: 'mail_send_reply', target: 'AAMkAGI2THVSAAA=', body: 'x', to: ['a@b.co'], nonce: '0000000000000001' });
 		assert.deepStrictEqual(await post(mail), { status: 200, body: { ok: true, id: null } });
 		assert.deepStrictEqual(sent, [['teams', '48:notes'], ['mail', 'AAMkAGI2THVSAAA=']]);
+	});
+
+	it('posts an approved list item comment once and refuses a changed text or a target that is not a list item', async () => {
+		const target = 'https://t.sharepoint.com/sites/a/Lists/RFQs/DispForm.aspx?ID=1193';
+		const request = signed({ tool: 'sharepoint_post_comment', target, body: '@[Gaynor Ollier](g@a.co) scoping would be 1 day' });
+		assert.deepStrictEqual(await post({ ...request, body: 'other text' }), { status: 403, body: { error: 'approval token does not match' } });
+		assert.deepStrictEqual(await post(request), { status: 200, body: { ok: true, id: '5' } });
+		assert.deepStrictEqual(await post(request), { status: 403, body: { error: 'nonce already used' } });
+		const library = signed({ tool: 'sharepoint_post_comment', target: 'https://t.sharepoint.com/sites/a/Shared%20Documents/x.docx', body: 'x', nonce: '0000000000000002' });
+		assert.strictEqual((await post(library)).status, 400);
+		const outside = signed({ tool: 'sharepoint_post_comment', target: 'https://evil.example/Lists/R/DispForm.aspx?ID=1', body: 'x', nonce: '0000000000000003' });
+		assert.strictEqual((await post(outside)).status, 400);
+		assert.deepStrictEqual(sent, [['comment', target]]);
 	});
 
 	it('rejects bad requests before sending anything', async () => {

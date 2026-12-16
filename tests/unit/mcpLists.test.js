@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { locateItem, commentText, itemFields } = require('../../app/sharePoint/listItems');
+const { locateItem, commentText, itemFields, parseMentions } = require('../../app/sharePoint/listItems');
 const { registerListTools } = require('../../app/mcp/tools/lists');
 
 const RFQ = 'https://advaniauk.sharepoint.com/sites/BCDevelopmentad-hoc-BCDevRFQs/Lists/RFQs/DispForm.aspx?ID=1193&commentId=3&e=x';
@@ -56,4 +56,12 @@ test('the tool renders columns, comments and attachments and saves attachments w
   lists.getItem = async (where) => require('../../app/sharePoint/listItems').locateItem(where);
   const bad = await handler({ list: 'https://evil.example/Lists/R/DispForm.aspx?ID=1' });
   assert.equal(bad.isError, true);
+});
+
+test('@[Name](email) mentions become placeholders, and a literal placeholder is refused', () => {
+  assert.deepEqual(parseMentions('@[Gaynor Ollier](g@a.co) @[Leanne White](l@a.co) 1 day'), {
+    text: '@mention{0} @mention{1} 1 day', mentions: [{ name: 'Gaynor Ollier', email: 'g@a.co' }, { name: 'Leanne White', email: 'l@a.co' }],
+  });
+  assert.deepEqual(parseMentions('no mentions'), { text: 'no mentions', mentions: [] });
+  assert.match(parseMentions('@mention{0} hi').error, /reserved/);
 });

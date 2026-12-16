@@ -9,6 +9,23 @@ const SYSTEM_FIELDS = new Set(['ContentType', 'Attachments', 'Edit', 'LinkTitle'
   '_ComplianceTagUserId', '_IsRecord', 'ComplianceAssetId', 'SelectTitle', 'ID']);
 
 const quote = (value) => String(value).replaceAll("'", "''");
+const MENTION = /@\[([^[\]\n]{1,100})\]\(([^()\s@]+@[^()\s@]+\.[^()\s@]+)\)/g;
+const MAX_MENTIONS = 20;
+
+/**
+ * Comment text with @[Name](email) mentions turned into SharePoint's @mention{n} placeholders.
+ * Returns { text, mentions } or { error }.
+ */
+function parseMentions(text) {
+  if (/@mention\{/.test(text)) return { error: 'text contains @mention{, which is reserved: write @[Name](email) for a mention' };
+  const mentions = [];
+  const out = text.replaceAll(MENTION, (all, name, email) => {
+    mentions.push({ name: name.trim(), email });
+    return `@mention{${mentions.length - 1}}`;
+  });
+  if (mentions.length > MAX_MENTIONS) return { error: `at most ${MAX_MENTIONS} mentions` };
+  return { text: out, mentions };
+}
 
 /**
  * Where a list item lives. `list` is a list form URL (DispForm.aspx?ID=12 or any page
@@ -72,15 +89,18 @@ class ListItemClient {
     this.#tokens.initialize(mainWindow);
   }
 
-  async #get(siteUrl, path, { raw = false } = {}) {
+  async #get(siteUrl, path, { raw = false, post } = {}) {
     const auth = await this.#tokens.get(new URL(siteUrl).origin);
     if (!auth.success) return auth;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
+      const headers = { Authorization: `Bearer ${auth.token}`, Accept: 'application/json;odata=nometadata' };
+      if (post) headers['Content-Type'] = 'application/json;odata=nometadata';
       const response = await fetch(`${siteUrl}/_api/${path}`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${auth.token}`, Accept: 'application/json;odata=nometadata' },
+        method: post ? 'POST' : 'GET',
+        headers,
+        ...(post ? { body: JSON.stringify(post) } : {}),
         signal: controller.signal,
       });
       if (!response.ok) {
@@ -127,6 +147,20 @@ class ListItemClient {
     };
   }
 
+  /**
+   * Add one comment to a list item. Only the gated send service calls this (app/sendService),
+   * never the MCP. `text` holds mentions as @[Name](email).
+   */
+  async postComment(where, text) {
+    const parsed = parseMentions(text);
+    if (parsed.error) return { success: false, status: 400, error: parsed.error };
+    const { siteUrl, listPath, id } = locateItem(where);
+    const payload = parsed.mentions.length ? { text: parsed.text, mentions: parsed.mentions } : { text: parsed.text };
+    const result = await this.#get(siteUrl, `web/${listPath}/items(${id})/Comments`, { post: payload });
+    if (!result.success) return result;
+    return { success: true, data: { id: result.data?.id ?? null, created: result.data?.createdDate ?? null } };
+  }
+
   /** Bytes of one attachment, by its server relative URL from getItem. */
   async getAttachment(siteUrl, serverRelativeUrl) {
     const result = await this.#get(siteUrl, `web/GetFileByServerRelativePath(decodedurl='${encodeURIComponent(quote(serverRelativeUrl))}')/$value`, { raw: true });
@@ -135,4 +169,4 @@ class ListItemClient {
   }
 }
 
-module.exports = { ListItemClient, locateItem, commentText, itemFields };
+module.exports = { ListItemClient, locateItem, commentText, itemFields, parseMentions };

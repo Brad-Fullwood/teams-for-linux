@@ -1,6 +1,7 @@
 const { randomInt } = require('node:crypto');
 const path = require('node:path');
 const { textToHtml, parseRecipients } = require('./format');
+const { locateItem, parseMentions } = require('../sharePoint/listItems');
 
 const REQUEST_TIMEOUT_MS = 30000;
 const OUTLOOK_RESOURCE = 'https://outlook.office.com';
@@ -46,6 +47,12 @@ const scopesOf = (token) => new Set(String(jwtClaims(token).scp || '').split(' '
 function checkTarget(tool, target, to = [], cc = []) {
   if (tool === 'mail_create_draft') {
     return parseRecipients(to).invalid || parseRecipients(cc).invalid ? { status: 400, error: 'invalid recipient' } : null;
+  }
+  if (tool === 'sharepoint_post_comment') {
+    let where;
+    try { where = locateItem({ list: target }); } catch (error) { return { status: 400, error: `target: ${error.message}` }; }
+    if (!where) return { status: 400, error: 'target is not a list item URL' };
+    return null;
   }
   if (tool === 'teams_send_message') {
     if (/@thread\.tacv2|;messageid=/i.test(target)) return { status: 400, error: 'channel threads are not supported' };
@@ -259,4 +266,13 @@ async function createMailDraft(deps, { to, cc = [], subject, body, replyTo, atta
   return { status: 200, id: draft.id, webLink: draft.webLink };
 }
 
-module.exports = { jwtClaims, scopesOf, checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, OutlookTokenSource, NOTES_TO_SELF };
+/** Post one comment on a SharePoint list item. target is the item's DispForm URL, body the text with @[Name](email) mentions. */
+async function postListComment({ listItemClient }, { target, body }) {
+  const parsed = parseMentions(body);
+  if (parsed.error) return { status: 400, error: parsed.error };
+  const result = await listItemClient.postComment({ list: target }, body);
+  if (!result.success) return { status: result.status === 400 ? 400 : 502, error: `SharePoint ${result.status ?? ''} ${result.error ?? ''}`.trim() };
+  return { status: 200, id: result.data.id === null ? null : String(result.data.id) };
+}
+
+module.exports = { postListComment, jwtClaims, scopesOf, checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, OutlookTokenSource, NOTES_TO_SELF };
