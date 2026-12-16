@@ -1,0 +1,138 @@
+const logger = require('electron-log');
+const { SharePointTokens } = require('./token');
+
+const REQUEST_TIMEOUT_MS = 30000;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+// Columns every list has that say nothing about the item.
+const SYSTEM_FIELDS = new Set(['ContentType', 'Attachments', 'Edit', 'LinkTitle', 'LinkTitleNoMenu', 'DocIcon', 'ItemChildCount',
+  'FolderChildCount', 'AppAuthor', 'AppEditor', '_UIVersionString', '_ComplianceFlags', '_ComplianceTag', '_ComplianceTagWrittenTime',
+  '_ComplianceTagUserId', '_IsRecord', 'ComplianceAssetId', 'SelectTitle', 'ID']);
+
+const quote = (value) => String(value).replaceAll("'", "''");
+
+/**
+ * Where a list item lives. `list` is a list form URL (DispForm.aspx?ID=12 or any page
+ * under /Lists/<name>/) or a list title with `siteUrl`. Returns { siteUrl, listPath, id }
+ * where listPath is the REST segment that selects the list.
+ */
+function locateItem({ list, id, siteUrl }) {
+  let url;
+  try { url = new URL(list); } catch { url = null; }
+  if (url) {
+    if (url.protocol !== 'https:' || !url.hostname.endsWith('.sharepoint.com') || url.username || url.password) throw new Error('list must be an https SharePoint URL');
+    const path = decodeURIComponent(url.pathname);
+    const at = path.indexOf('/Lists/');
+    if (at < 0) throw new Error('list URL has no /Lists/<name>/ segment');
+    const name = path.slice(at + '/Lists/'.length).split('/')[0];
+    const site = path.slice(0, at);
+    const itemId = id ?? Number(url.searchParams.get('ID'));
+    if (!Number.isInteger(itemId) || itemId < 1) throw new Error('no item id: pass id or a URL with ?ID=');
+    return { siteUrl: `${url.origin}${site}`, listPath: `GetList('${encodeURIComponent(quote(`${site}/Lists/${name}`))}')`, id: itemId };
+  }
+  if (!siteUrl) throw new Error('siteUrl is needed when list is a title');
+  const site = new URL(siteUrl);
+  if (site.protocol !== 'https:' || !site.hostname.endsWith('.sharepoint.com')) throw new Error('siteUrl must be an https SharePoint URL');
+  if (!Number.isInteger(id) || id < 1) throw new Error('id is needed when list is a title');
+  return { siteUrl: `${site.origin}${site.pathname.replace(/\/$/, '')}`, listPath: `lists/getbytitle('${encodeURIComponent(quote(list))}')`, id };
+}
+
+/** Comment text with each @mention{n} placeholder replaced by the person's name. */
+function commentText(comment) {
+  const mentions = comment.mentions ?? [];
+  return String(comment.text ?? '').replaceAll(/@mention\{(\d+)\}/g, (all, n) => (mentions[Number(n)]?.name ? `@${mentions[Number(n)].name}` : all));
+}
+
+/** Readable columns of an item: display name -> text, system and empty columns left out. */
+function itemFields(values, fields) {
+  const titles = new Map();
+  for (const f of fields) {
+    if (f.Hidden || SYSTEM_FIELDS.has(f.InternalName)) continue;
+    if (f.FromBaseType && !['Title', 'Created', 'Modified', 'Author', 'Editor'].includes(f.InternalName)) continue;
+    titles.set(f.InternalName, f.Title);
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(values ?? {})) {
+    const name = key.replaceAll('_x005f_', '_');
+    const title = titles.get(name);
+    if (!title || value === null || String(value).trim() === '') continue;
+    out[title] = String(value);
+  }
+  return out;
+}
+
+/**
+ * Read-only access to SharePoint list items (an RFQ, a request), which Graph does not
+ * serve with the Teams token. Uses SharePoint REST with a Teams-issued SharePoint token,
+ * the same route as meeting transcripts. Every call is a GET.
+ */
+class ListItemClient {
+  #tokens = new SharePointTokens();
+
+  initialize(mainWindow) {
+    this.#tokens.initialize(mainWindow);
+  }
+
+  async #get(siteUrl, path, { raw = false } = {}) {
+    const auth = await this.#tokens.get(new URL(siteUrl).origin);
+    if (!auth.success) return auth;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${siteUrl}/_api/${path}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${auth.token}`, Accept: 'application/json;odata=nometadata' },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        logger.warn('[SP_LISTS] SharePoint request failed', { status: response.status });
+        let message = `HTTP ${response.status}`;
+        try { message = JSON.parse(await response.text())?.['odata.error']?.message?.value || message; } catch { /* keep the status */ }
+        return { success: false, status: response.status, error: message };
+      }
+      if (raw) return { success: true, data: Buffer.from(await response.arrayBuffer()) };
+      return { success: true, data: await response.json() };
+    } catch (error) {
+      return { success: false, error: error.name === 'AbortError' ? 'Request timed out' : error.message };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /** Fields, comments and attachment names of one item. */
+  async getItem(where) {
+    const { siteUrl, listPath, id } = locateItem(where);
+    const item = `web/${listPath}/items(${id})`;
+    const [values, fields, comments, attachments] = await Promise.all([
+      this.#get(siteUrl, `${item}/FieldValuesAsText`),
+      this.#get(siteUrl, `web/${listPath}/fields?$select=InternalName,Title,Hidden,FromBaseType`),
+      this.#get(siteUrl, `${item}/Comments`),
+      this.#get(siteUrl, `${item}/AttachmentFiles`),
+    ]);
+    if (!values.success) return values;
+    const errors = {};
+    if (!fields.success) errors.fields = fields.error;
+    if (!comments.success) errors.comments = comments.error;
+    if (!attachments.success) errors.attachments = attachments.error;
+    return {
+      success: true,
+      data: {
+        siteUrl,
+        id,
+        fields: itemFields(values.data, fields.data?.value ?? []),
+        comments: (comments.data?.value ?? []).map((c) => ({ author: c.author?.name ?? '', created: c.createdDate, text: commentText(c), replies: c.replyCount ?? 0 }))
+          .sort((a, b) => String(a.created).localeCompare(String(b.created))),
+        attachments: (attachments.data?.value ?? []).map((a) => ({ name: a.FileName, serverRelativeUrl: a.ServerRelativeUrl })),
+        errors,
+      },
+    };
+  }
+
+  /** Bytes of one attachment, by its server relative URL from getItem. */
+  async getAttachment(siteUrl, serverRelativeUrl) {
+    const result = await this.#get(siteUrl, `web/GetFileByServerRelativePath(decodedurl='${encodeURIComponent(quote(serverRelativeUrl))}')/$value`, { raw: true });
+    if (result.success && result.data.length > MAX_ATTACHMENT_BYTES) return { success: false, error: 'Attachment too large (limit 25 MB)' };
+    return result;
+  }
+}
+
+module.exports = { ListItemClient, locateItem, commentText, itemFields };
