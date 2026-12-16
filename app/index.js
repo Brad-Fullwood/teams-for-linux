@@ -732,7 +732,7 @@ function initializeMcpService() {
   });
   // Gated send endpoint: starts only when the work-assistant send secret exists.
   sendService = new SendService();
-  sendService.initialize({ graphApiClient, chatServiceClient, mainWindow: mainAppWindow.getWindow() }).catch((error) => {
+  sendService.initialize({ graphApiClient, chatServiceClient, listItemClient, mainWindow: mainAppWindow.getWindow() }).catch((error) => {
     console.error("[SEND] Failed to start send service", { message: error.message });
   });
 }
