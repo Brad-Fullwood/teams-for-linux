@@ -21,6 +21,7 @@ const { LiveCaptionsWriter } = require("./liveCaptions");
 const { SendService } = require("./sendService");
 const ChatServiceClient = require("./chatService");
 const { TranscriptClient } = require("./chatService/transcripts");
+const { ListItemClient } = require("./sharePoint/listItems");
 const { allowedChannels } = require("./security/ipcValidator");
 const { installIpcSecurity } = require("./security/ipcSecurity");
 const { installWebviewGuard } = require("./security/webviewGuard");
@@ -723,8 +724,10 @@ function initializeMcpService() {
   chatServiceClient.initialize(mainAppWindow.getWindow());
   const transcriptClient = new TranscriptClient({ graphApiClient, chatServiceClient });
   transcriptClient.initialize(mainAppWindow.getWindow());
+  const listItemClient = new ListItemClient();
+  listItemClient.initialize(mainAppWindow.getWindow());
   mcpService = new McpService(config);
-  mcpService.initialize(graphApiClient, chatServiceClient, transcriptClient).catch((error) => {
+  mcpService.initialize(graphApiClient, chatServiceClient, transcriptClient, listItemClient).catch((error) => {
     console.error("[MCP] Failed to start MCP server", { message: error.message });
   });
   // Gated send endpoint: starts only when the work-assistant send secret exists.
