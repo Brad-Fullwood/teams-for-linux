@@ -10,3 +10,6 @@ with the Teams token.
   (`FieldValuesAsText`), comments and attachment names. `getAttachment` returns an attachment's
   bytes (25 MB limit). Every call is a GET. The MCP tool is `sharepoint_list_item`
   (`app/mcp/tools/lists.js`).
+- `ListItemClient.postComment(where, text)` adds one comment, mentions written `@[Name](email)`. Only
+  the gated send service calls it (`sharepoint_post_comment` in `app/sendService/`), so the MCP stays
+  read-only.

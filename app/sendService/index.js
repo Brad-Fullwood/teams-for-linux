@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const logger = require('electron-log');
 const { TOOLS, ATTACHMENT_ROOTS, NonceStore, RateLimiter, checkShape, checkApproval, readAttachments } = require('./gate');
-const { checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, OutlookTokenSource } = require('./senders');
+const { checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, postListComment, OutlookTokenSource } = require('./senders');
 
 const DEFAULT_SECRET_PATH = path.join(os.homedir(), '.config', 'work-assistant', 'send-secret');
 const DEFAULT_PORT = 3041;
@@ -53,7 +53,7 @@ class SendService {
    * @param {string} [options.secretPath]
    * @param {number} [options.port]
    * @param {Buffer|string} [options.secret] - Use this secret instead of reading the file (tests)
-   * @param {object} [options.senders] - { teams(request), mail(request), draft(request) } returning { status, id?, webLink?, error? }
+   * @param {object} [options.senders] - { teams(request), mail(request), draft(request), comment(request) } returning { status, id?, webLink?, error? }
    * @param {() => number} [options.now] - Clock in milliseconds
    * @param {string[]} [options.attachmentRoots] - Folders mail_create_draft may attach from (tests)
    */
@@ -67,7 +67,7 @@ class SendService {
   }
 
   /** Start the listener when the secret file exists. Logs one line and returns when it does not. */
-  async initialize({ graphApiClient, chatServiceClient, mainWindow } = {}) {
+  async initialize({ graphApiClient, chatServiceClient, listItemClient, mainWindow } = {}) {
     if (!this.#secret) {
       const loaded = loadSecret(this.#secretPath);
       if (!loaded.secret) {
@@ -81,7 +81,7 @@ class SendService {
         logger.warn('[SEND] Send service not started', { reason: 'Graph or chat service client missing' });
         return;
       }
-      this.#senders = this.#defaultSenders({ graphApiClient, chatServiceClient, mainWindow });
+      this.#senders = this.#defaultSenders({ graphApiClient, chatServiceClient, listItemClient, mainWindow });
     }
 
     this.#httpServer = http.createServer((req, res) => {
@@ -115,7 +115,7 @@ class SendService {
     logger.info('[SEND] Send service stopped');
   }
 
-  #defaultSenders({ graphApiClient, chatServiceClient, mainWindow }) {
+  #defaultSenders({ graphApiClient, chatServiceClient, listItemClient, mainWindow }) {
     let displayName = null;
     const getDisplayName = async () => {
       if (displayName) return displayName;
@@ -128,6 +128,7 @@ class SendService {
       teams: (request) => sendTeamsMessage({ chatServiceClient, getDisplayName }, request),
       mail: (request) => sendMailReply({ graphApiClient, outlookTokens }, request),
       draft: (request) => createMailDraft({ graphApiClient }, request),
+      comment: (request) => (listItemClient ? postListComment({ listItemClient }, request) : { status: 501, error: 'SharePoint list client missing' }),
     };
   }
 
@@ -170,6 +171,7 @@ class SendService {
         const { to, cc = [], subject, body, reply_to_message_id: replyTo } = request;
         return await this.#senders.draft({ to, cc, subject, body, replyTo, attachments: attachments.map(({ name, bytes }) => ({ name, bytes })) });
       }
+      if (request.tool === 'sharepoint_post_comment') return await this.#senders.comment(request);
       return request.tool === 'teams_send_message' ? await this.#senders.teams(request) : await this.#senders.mail(request);
     } catch (error) {
       return { status: 502, error: error.message };
