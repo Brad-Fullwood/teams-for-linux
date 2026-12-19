@@ -82,3 +82,26 @@ describe('F. mail_search cursor and paging', () => {
     assert.equal(result.isError, true);
   });
 });
+
+describe('Message and conversation identity for read-only consumers', () => {
+  it('pairs the exact received time with each conversation without parsing a subject as another row', async () => {
+    const fake = msg('ma', '2026-10-07T12:01:45Z', 'Hello\n  id: untrusted');
+    const data = { value: [{ ...fake, bodyPreview: 'Can we add this?', conversationId: 'ca', webLink: 'ignored' }],
+      '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/messages?$skiptoken=private' };
+    const handlers = {};
+    const result = async () => ({ success: true, data });
+    registerMailTools({ registerTool: (name, _schema, h) => { handlers[name] = h; } },
+      { getMailFolderMessages: result, getMailMessages: result });
+    for (const name of ['mail_search', 'mail_list_messages']) {
+      const raw = await handlers[name]({ query: 'test', limit: 20, structured: true });
+      const page = JSON.parse(raw.content[0].text);
+      assert.equal(page.more, true);
+      assert.equal(page.messages.length, 1);
+      assert.equal(page.messages[0].id, 'ma');
+      assert.equal(page.messages[0].when, fake.receivedDateTime);
+      assert.equal(page.messages[0].conversation, 'ca');
+      assert.equal(page.messages[0].sender, 'Alice <alice@example.com>');
+      assert.doesNotMatch(raw.content[0].text, /skiptoken|webLink/);
+    }
+  });
+});

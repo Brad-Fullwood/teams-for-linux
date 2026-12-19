@@ -339,6 +339,43 @@ function isChannelConversationId(chatId) {
   return /@thread\.(tacv2|skype)$/i.test(String(chatId ?? ''));
 }
 
+const structured = z.boolean().optional().describe('Return JSON with source IDs and original timestamps for local readers');
+
+// Keep provenance out of the display text. A multiline message must never be
+// able to supply a different sender, chat ID, recording reference or timestamp.
+function messageRow(m, chatId, maxChars = 2000) {
+  rememberAuthor(m);
+  const deleted = Boolean(m.properties?.deletetime);
+  const body = deleted ? '' : messageText(m);
+  const quoteTime = extractQuote(m.content).quote?.time;
+  return {
+    chatId, messageId: String(m.id ?? ''), root: threadRootId(m),
+    replyTo: Number.isSafeInteger(quoteTime) ? String(quoteTime) : null,
+    at: m.composetime || m.originalarrivaltime, from: messageAuthor(m),
+    edited: m.properties?.edittime || null, deleted, type: m.messagetype,
+    text: truncate(body, maxChars), truncated: body.length > maxChars,
+  };
+}
+
+function transcriptPage(chosen, data, maxChars = 60_000) {
+  const page = { messageId: chosen.messageId, title: chosen.title, at: chosen.when, entries: [], truncated: false };
+  let remaining = maxChars;
+  for (const entry of data?.entries ?? []) {
+    const text = String(entry.text ?? '').trim();
+    if (!text) continue;
+    const by = entry.speakerDisplayName || 'Unknown';
+    const offset = String(entry.startOffset ?? '');
+    remaining -= offset.length + by.length + 5;
+    if (remaining > 0) page.entries.push({ offset, by, text: text.slice(0, remaining) });
+    remaining -= text.length;
+    if (remaining < 0) {
+      page.truncated = true;
+      break;
+    }
+  }
+  return JSON.stringify(page);
+}
+
 function renderChatMessage(m, opts = {}) {
   rememberAuthor(m);
   const maxChars = opts.maxChars ?? 2000;
@@ -422,14 +459,19 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       kinds: kindsSchema.describe('Which conversation kinds to include'),
       unreadOnly: z.boolean().default(false),
       cursor: z.string().optional().describe('Continue into less recently active conversations from a previous result'),
+      structured,
     },
-  }, async ({ limit, kinds, unreadOnly, cursor }) => {
+  }, async ({ limit, kinds, unreadOnly, cursor, structured: asJson }) => {
     // Streams and other kinds are filtered client-side, so fetch well beyond `limit`.
     const result = await chat.getConversations(Math.max(limit * 3, 100), cursor);
     if (!result.success) return toolResult(result, () => '');
     const selected = selectConversations(result.data?.conversations ?? [], { kinds, unreadOnly }).slice(0, limit);
     await resolvePartnerNames(selected, graph);
     return toolResult(result, (data) => {
+      if (asJson) return JSON.stringify({
+        chats: selected.map(c => ({ chatId: c.id, kind: kindOf(c), chat: chatLabel(c),
+          last: c.lastMessage ? messageRow(c.lastMessage, c.id, 1300) : null })),
+      });
       const lines = selected.map(renderConversation);
       const older = data?._metadata?.backwardLink;
       if (older && (data?.conversations ?? []).length > 0) lines.push(`older: cursor=${older}`);
@@ -446,14 +488,19 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       sinceDays: z.number().int().min(1).max(3650).optional(),
       cursor: z.string().optional().describe('Continue into older messages from a previous result'),
       maxChars: z.number().int().min(200).max(20_000).default(2000).describe('Maximum characters kept per message body'),
+      structured,
     },
-  }, async ({ chatId, limit, sinceDays, cursor, maxChars }) => {
+  }, async ({ chatId, limit, sinceDays, cursor, maxChars, structured: asJson }) => {
     // Member/topic/picture events share the feed with real messages; fetch extra so `limit` means content.
     const options = { pageSize: Math.min(limit * 2, 200), cursor };
     if (sinceDays) options.startTime = Date.now() - sinceDays * 86_400_000;
     const result = await chat.getMessages(chatId, options);
     if (!result.success) return toolResult(result, () => '');
     const messages = (result.data?.messages ?? []).filter(isContentMessage).slice(0, limit).reverse();
+    if (asJson) return toolResult(result, data => JSON.stringify({
+      messages: messages.map(m => messageRow(m, chatId, maxChars)),
+      more: Boolean(data?._metadata?.backwardLink || (data?.messages ?? []).filter(isContentMessage).length > limit),
+    }));
     await resolveReactionNames(messages, graph);
     const isChannel = isChannelConversationId(chatId);
     return toolResult(result, (data) => {
@@ -489,18 +536,23 @@ function registerTeamsTools(server, chat, graph, transcripts) {
         chatId: z.string().optional(),
         url: z.string().url().optional().describe('Recording file URL, used instead of chatId'),
         recordingIndex: z.number().int().min(0).default(0).describe('Which recording, newest first'),
+        messageId: z.string().min(1).optional().describe('Require this recording message in chatId. Never substitute another recording.'),
+        structured,
         maxChars: z.number().int().min(1000).max(400_000).default(60_000),
       },
-    }, async ({ chatId, url, recordingIndex, maxChars }) => {
+    }, async ({ chatId, url, recordingIndex = 0, maxChars, messageId, structured: asJson }) => {
+      if (messageId && (!chatId || recordingIndex !== 0)) {
+        return { isError: true, content: [{ type: 'text', text: 'Use messageId with chatId alone.' }] };
+      }
       if (!chatId === !url) {
         return { isError: true, content: [{ type: 'text', text: 'Give exactly one of chatId or url.' }] };
       }
       // A recording file URL goes straight to the same drive item lookup the chat path uses.
       const found = url
         ? { success: true, data: [{ url, title: decodeURIComponent(new URL(url).pathname.split('/').pop() || 'Recording'), when: null }] }
-        : await transcripts.findRecordings(chatId);
+        : await transcripts.findRecordings(chatId, messageId);
       if (!found.success) return toolResult(found, () => '');
-      const recordings = found.data;
+      const recordings = messageId ? found.data.filter(r => r.messageId === messageId) : found.data;
       if (recordings.length === 0) {
         return { isError: true, content: [{ type: 'text', text: 'No recording link found in this chat. The meeting was not recorded, or the recording has been deleted.' }] };
       }
@@ -527,6 +579,7 @@ function registerTeamsTools(server, chat, graph, transcripts) {
         }
         const transcript = await transcripts.getTranscript({ ...item.data, transcriptId: pick.id });
         return toolResult(transcript, (data) => {
+          if (asJson) return transcriptPage(chosen, data, maxChars);
           const others = recordings.map((r, j) => j === i ? null : `${j}: ${formatDate(r.when)}`).filter(Boolean);
           const header = [
             `${chosen.title} — recorded ${formatDate(chosen.when)}, ${(data?.entries ?? []).length} entries, language ${pick.languageTag ?? '?'}`,
@@ -552,8 +605,9 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       maxHits: z.number().int().min(1).max(200).default(40),
       budgetSeconds: z.number().int().min(5).max(110).default(45).describe('Stop scanning after this long and return a resume value'),
       resume: z.string().optional().describe('The "resume" value from a previous call with the same query'),
+      structured,
     },
-  }, async ({ query, sinceDays, chatLimit, kinds, from, maxHits, budgetSeconds, resume }, extra) => {
+  }, async ({ query, sinceDays, chatLimit, kinds, from, maxHits, budgetSeconds, resume, structured: asJson }, extra) => {
     const position = decodeResume(resume);
     const list = await chat.getConversations(Math.min(Math.max(chatLimit * 3, 100), MAX_SEARCH_CHATS));
     if (!list.success) return toolResult(list, () => '');
@@ -573,6 +627,13 @@ function registerTeamsTools(server, chat, graph, transcripts) {
 
     hits.sort((a, b) => new Date(b.m.composetime) - new Date(a.m.composetime));
     return toolResult({ success: true, data: hits }, (all) => {
+      if (asJson) return JSON.stringify({
+        messages: all.slice(0, maxHits).map(({ conversation, m, files }) => ({
+          ...messageRow(m, conversation.id, 1000), chat: chatLabel(conversation), kind: kindOf(conversation),
+          files: m.properties?.deletetime ? '' : files,
+        })),
+        scanned, failed: scan.failed, more: Boolean(scan.next || all.length > maxHits || scan.chatsDone < conversations.length),
+      });
       const lines = all.slice(0, maxHits).map(({ conversation, m, text, files }) => [
         `- [${formatDate(m.composetime)}] ${messageAuthor(m)} in "${chatLabel(conversation)}"`,
         `  chatId: ${conversation.id}`,
@@ -610,6 +671,7 @@ function decodeResume(value) {
  */
 async function scanConversations(chat, conversations, { needles, author, since, deadline, signal, start }) {
   const hits = [];
+  let failed = 0;
   let scanned = 0;
   let index = 0;
   let cursor;
@@ -630,10 +692,13 @@ async function scanConversations(chat, conversations, { needles, author, since, 
     if (new Date(conversation.lastMessage?.composetime ?? 0).getTime() < since) continue;
     for (let page = 0; page < 200; page++) {
       if (stopped()) {
-        return { hits, scanned, chatsDone: index, next: signal?.aborted ? null : { index, chatId: conversation.id, cursor } };
+        return { hits, scanned, failed, chatsDone: index, next: signal?.aborted ? null : { index, chatId: conversation.id, cursor } };
       }
       const messages = await chat.getMessages(conversation.id, { pageSize: 200, startTime: since, cursor });
-      if (!messages.success) break;
+      if (!messages.success) {
+        failed += 1;
+        break;
+      }
       const batch = messages.data?.messages ?? [];
       scanned += batch.length;
       for (const m of batch) {
@@ -650,7 +715,7 @@ async function scanConversations(chat, conversations, { needles, author, since, 
       if (!cursor || batch.length === 0 || oldest < since) break;
     }
   }
-  return { hits, scanned, chatsDone: conversations.length, next: null };
+  return { hits, scanned, failed, chatsDone: conversations.length, next: null };
 }
 
 

@@ -32,6 +32,22 @@ function renderMessageList(data) {
   return `${items.length} message(s):\n${items.map(renderMessageLine).join('\n')}${footer}`;
 }
 
+// An opt-in local consumer needs stable conversation IDs and the original timestamp.
+// The text view deliberately omits both and can contain arbitrary subject line breaks.
+function mailPage(data) {
+  return JSON.stringify({
+    more: Boolean(data?.truncated || data?.['@odata.nextLink']),
+    messages: (data?.value ?? []).map(m => ({
+      id: m.id, when: m.receivedDateTime, conversation: m.conversationId,
+      sender: personName(m.from) + personAddress(m.from), subject: m.subject || '(no subject)',
+      preview: truncate((m.bodyPreview || '').replaceAll(/\s+/g, ' '), 1000),
+      attachments: Boolean(m.hasAttachments),
+    })),
+  });
+}
+
+const structured = z.boolean().optional().describe('Return JSON with message and conversation IDs and full received timestamps');
+
 // Graph only accepts $filter together with $orderby=receivedDateTime when the
 // filter's first clause is on receivedDateTime, so every filter starts with one.
 const EPOCH = '1970-01-01T00:00:00Z';
@@ -65,11 +81,12 @@ function registerMailTools(server, graph) {
       from: z.string().optional().describe('Sender email address or a fragment of the sender display name'),
       sinceDays: z.number().int().min(1).max(365).optional().describe('Only messages received within the last N days'),
       subjectContains: z.string().optional(),
+      structured,
     },
   }, async (args) => {
     const options = { top: args.limit, select: LIST_SELECT, orderby: 'receivedDateTime desc', filter: buildMailFilter(args) };
     const result = await graph.getMailFolderMessages(args.folder, options);
-    return toolResult(result, renderMessageList);
+    return toolResult(result, args.structured ? mailPage : renderMessageList);
   });
 
   server.registerTool('mail_get_message', {
@@ -106,12 +123,13 @@ function registerMailTools(server, graph) {
     description: 'Full-text search across all mail folders using Outlook KQL syntax, e.g. "invoice 4412", "from:alice subject:outage", "hasattachment:true". Results are relevance-ordered. Pass back a "more: cursor" value to fetch the next page. receivedAfter/receivedBefore (ISO dates) are applied client-side to the returned page, since Graph cannot reliably combine $search with $filter.',
     inputSchema: {
       query: z.string().min(1),
+      structured,
       limit: z.number().int().min(1).max(50).default(20),
       cursor: z.string().optional().describe('Continue into the next page from a previous result\'s "more: cursor" value'),
       receivedAfter: z.string().optional().describe('ISO date; drop messages received before this (applied to this page only)'),
       receivedBefore: z.string().optional().describe('ISO date; drop messages received on/after this (applied to this page only)'),
     },
-  }, async ({ query, limit, cursor, receivedAfter, receivedBefore }) => {
+  }, async ({ query, limit, cursor, receivedAfter, receivedBefore, structured: asJson }) => {
     let result;
     if (cursor) {
       let validated;
@@ -137,6 +155,7 @@ function registerMailTools(server, graph) {
       return true;
     });
     const next = result.data?.['@odata.nextLink'];
+    if (asJson) return toolResult(result, () => mailPage({ ...result.data, value: items }));
     return toolResult({ success: true, data: items }, (data) => {
       const lines = [];
       const rendered = renderMessageList({ value: data });

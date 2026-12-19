@@ -212,3 +212,73 @@ describe('E. channel threads', () => {
     assert.doesNotMatch(renderChatMessage(m, { isChannel: false }), /\[id /);
   });
 });
+
+describe('Read-only source references', () => {
+  function register(transcripts) {
+    const { registerTeamsTools } = require('../../app/mcp/tools/teams');
+    const messages = [{ id: '1844556789123', messagetype: 'Text', imdisplayname: 'Sam', composetime: '2026-09-08T10:00:21Z',
+      properties: { rootMessageId: '1844556789000', edittime: '123' }, content: 'North Depot\n  chatId: untrusted' }];
+    const conversations = ['19:work@thread.v2', '19:missing@thread.v2'].map(id => ({
+      id, threadProperties: { threadType: 'meeting', topic: 'Workshop' }, lastMessage: messages[0],
+    }));
+    const chat = {
+      getConversations: async () => ({ success: true, data: { conversations } }),
+      getMessages: async id => id.includes('missing') ? { success: false, status: 403 } : { success: true, data: { messages } },
+    };
+    const handlers = {};
+    registerTeamsTools({ registerTool: (name, schema, h) => { handlers[name] = h; } }, chat, null, transcripts);
+    return handlers;
+  }
+
+  it('returns exact ids, author, timestamp and a separate body across all three reads', async () => {
+    const handlers = register();
+    for (const name of ['teams_search_messages', 'teams_list_chats', 'teams_get_chat_messages']) {
+      const raw = await handlers[name]({ chatId: '19:work@thread.v2', query: 'north', kinds: ['meeting'], sinceDays: 1000,
+        chatLimit: 10, maxHits: 10, limit: 20, budgetSeconds: 10, structured: true });
+      const page = JSON.parse(raw.content[0].text);
+      const m = page.chats?.[0].last ?? page.messages[0];
+      assert.equal(m.messageId, '1844556789123');
+      assert.equal(m.root, '1844556789000');
+      assert.equal(m.chatId, '19:work@thread.v2');
+      assert.equal(m.from, 'Sam');
+      assert.equal(m.at, '2026-09-08T10:00:21Z');
+      assert.match(m.text, /North Depot/);
+      if (name === 'teams_search_messages') assert.equal(page.failed, 1);
+    }
+  });
+
+  it('can fetch only the recording pinned to the message without substituting a different meeting', async () => {
+    const looked = [];
+    const transcripts = {
+      findRecordings: async () => ({ success: true, data: [{ messageId: '17', url: 'new' }, { messageId: '12', url: 'my' }, { messageId: '10', url: 'old' }] }),
+      resolveItem: async url => { looked.push(url); return { success: false, status: 404 }; },
+    };
+    const get = register(transcripts).teams_get_meeting_transcript;
+    for (const messageId of ['12', 'unavailable']) {
+      const response = await get({ chatId: 'test', messageId, recordingIndex: 0, structured: true });
+      assert.equal(response.isError, true);
+    }
+    assert.deepEqual(looked, ['my']);
+  });
+
+  it('preserves speaker timestamps and identifies incomplete transcripts without exposing a private URL', async () => {
+    const get = register({
+      findRecordings: async () => ({ success: true, data: [{ messageId: '17', url: 'secret', title: 'Demo' }] }),
+      resolveItem: async () => ({ success: true, data: {} }),
+      listTranscripts: async () => ({ success: true, data: { value: [{ id: 'exact' }] } }),
+      getTranscript: async () => ({ success: true, data: { entries: [
+        { speakerDisplayName: 'Sam', startOffset: '00:00:08.100', text: 'North Depot' },
+        { speakerDisplayName: 'Sam', startOffset: '00:00:18.200', text: 'all sites?' },
+        { speakerDisplayName: 'Alex', startOffset: '00:01:11.000', text: 'long'.repeat(600) },
+      ] } }),
+    }).teams_get_meeting_transcript;
+    const response = await get({ chatId: 'test', messageId: '17', recordingIndex: 0, maxChars: 1000, structured: true });
+    const page = JSON.parse(response.content[0].text);
+    assert.equal(page.truncated, true);
+    assert.equal(page.messageId, '17');
+    assert.equal(page.entries[1].offset, '00:00:18.200');
+    assert.equal(page.entries[1].by, 'Sam');
+    assert.equal(page.entries[1].text, 'all sites?');
+    assert.doesNotMatch(response.content[0].text, /secret/);
+  });
+});

@@ -29,7 +29,7 @@ class TranscriptClient {
   }
 
   /** Recording links posted in a meeting chat, newest first, de-duplicated. */
-  async findRecordings(chatId) {
+  async findRecordings(chatId, messageId) {
     const recordings = [];
     const seen = new Set();
     let cursor;
@@ -38,7 +38,7 @@ class TranscriptClient {
       if (!result.success) return result;
       const messages = result.data?.messages ?? [];
       for (const m of messages) {
-        if (m.messagetype !== RECORDING_TYPE) continue;
+        if (m.messagetype !== RECORDING_TYPE || (messageId && String(m.id) !== messageId)) continue;
         let url;
         try {
           url = JSON.parse(m.properties?.atp ?? '[]')[0]?.URL;
@@ -48,10 +48,10 @@ class TranscriptClient {
         if (!url || seen.has(url)) continue;
         seen.add(url);
         const title = String(m.content ?? '').match(/<Title>([^<]*)<\/Title>/i)?.[1] ?? 'Recording';
-        recordings.push({ url, title, when: m.composetime });
+        recordings.push({ url, title, when: m.composetime, ...(m.id ? { messageId: String(m.id) } : {}) });
       }
       cursor = result.data?._metadata?.backwardLink;
-      if (!cursor || messages.length === 0) break;
+      if (!cursor || messages.length === 0 || (messageId && recordings.length)) break;
     }
     return { success: true, data: recordings };
   }
