@@ -69,17 +69,12 @@ class TranscriptClient {
   }
 
   async #spGet(siteUrl, path) {
-    const origin = new URL(siteUrl).origin;
-    const auth = await this.#spTokens.get(origin);
-    if (!auth.success) return auth;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const response = await fetch(`${siteUrl}/_api/v2.1/${path}`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${auth.token}`, Accept: 'application/json' },
-        signal: controller.signal,
-      });
+      const read = await this.#spTokens.read(`${siteUrl}/_api/v2.1/${path}`, { Accept: 'application/json' }, controller.signal);
+      if (!read.success) return read;
+      const { response } = read;
       const text = await response.text();
       let data = null;
       try {

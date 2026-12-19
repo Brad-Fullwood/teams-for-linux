@@ -109,20 +109,26 @@ class ListItemClient {
   }
 
   async #get(siteUrl, path, { raw = false, post, etag } = {}) {
-    const auth = await this.#tokens.get(new URL(siteUrl).origin);
-    if (!auth.success) return auth;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-      const headers = { Authorization: `Bearer ${auth.token}`, Accept: 'application/json;odata=nometadata' };
-      if (post) headers['Content-Type'] = 'application/json;odata=nometadata';
+      const headers = { Accept: 'application/json;odata=nometadata' };
       if (etag) headers['If-Match'] = etag;
-      const response = await fetch(`${siteUrl}/_api/${path}`, {
-        method: post ? 'POST' : 'GET',
-        headers,
-        ...(post ? { body: JSON.stringify(post) } : {}),
-        signal: controller.signal,
-      });
+      const url = `${siteUrl}/_api/${path}`;
+      let response;
+      if (post) {
+        const origin = new URL(siteUrl).origin;
+        const auth = await this.#tokens.get(origin);
+        if (!auth.success) return auth;
+        headers.Authorization = `Bearer ${auth.token}`;
+        headers['Content-Type'] = 'application/json;odata=nometadata';
+        response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(post), signal: controller.signal, redirect: 'error' });
+        if (response.status === 401) this.#tokens.reject(origin, auth.token);
+      } else {
+        const read = await this.#tokens.read(url, headers, controller.signal);
+        if (!read.success) return read;
+        response = read.response;
+      }
       if (!response.ok) {
         logger.warn('[SP_LISTS] SharePoint request failed', { status: response.status });
         let message = `HTTP ${response.status}`;

@@ -8,6 +8,121 @@ const { registerListTools } = require('../../app/mcp/tools/lists');
 const { ListItemClient } = require('../../app/sharePoint/listItems');
 const { SharePointTokens } = require('../../app/sharePoint/token');
 
+function signedClient(Client = ListItemClient) {
+  const renewals = [];
+  const client = new Client({});
+  client.initialize({ webContents: { executeJavaScript: async (source) => {
+    const renewed = source.includes('forceRenew: true');
+    renewals.push(renewed);
+    return { success: true, token: renewed ? 'fresh' : 'old', expiry: new Date(Date.now() + 3600000) };
+  } } });
+  return { client, renewals };
+}
+
+test('parallel list reads recover one rejected session and retain the replacement', async (t) => {
+  const { client, renewals } = signedClient();
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    attempts++;
+    assert.equal(options.method, 'GET');
+    if (options.headers.Authorization === 'Bearer old') {
+      if (url.includes('currentuser')) await new Promise((resolve) => setImmediate(resolve));
+      return new Response('', { status: 401 });
+    }
+    assert.equal(options.headers.Authorization, 'Bearer fresh');
+    return Response.json(url.includes('currentuser') ? { Id: 1 } : { value: [{ Id: 8 }] });
+  });
+  const args = { list: RFQ, limit: 2 };
+  assert.equal((await client.getPage(args)).success, true);
+  assert.equal((await client.getPage(args)).success, true);
+  assert.deepEqual(renewals, [false, true]);
+  assert.equal(attempts, 6);
+});
+
+test('each SharePoint host refreshes before expiry, including a provider reporting epoch seconds', async (t) => {
+  let now = 1800000000000;
+  t.mock.method(Date, 'now', () => now);
+  const calls = [];
+  const tokens = new SharePointTokens();
+  tokens.initialize({ webContents: { executeJavaScript: async (source) => {
+    calls.push(source.includes('forceRenew: true'));
+    return { success: true, token: String(calls.length), expiry: String(now / 1000 + 3600) };
+  } } });
+  const a = 'https://a.sharepoint.com';
+  const b = 'https://a-my.sharepoint.com';
+  assert.equal((await tokens.get(a)).token, '1');
+  now += 45 * 60 * 1000;
+  assert.equal((await tokens.get(a)).token, '1');
+  assert.equal((await tokens.get(b)).token, '2');
+  now += 12 * 60 * 1000;
+  assert.equal((await tokens.get(a)).token, '3');
+  assert.equal((await tokens.get(b)).token, '2');
+  tokens.reject(a, '1');
+  assert.equal((await tokens.get(a)).token, '3');
+  assert.deepEqual(calls, [false, false, true]);
+});
+
+test('failed renewal exposes no provider detail and does not cache the rejected session', async (t) => {
+  let attempts = 0;
+  const client = new ListItemClient();
+  client.initialize({ webContents: { executeJavaScript: async () => {
+    attempts++;
+    if (attempts === 2) throw new Error('private provider detail');
+    return { success: true, token: attempts === 1 ? 'expired' : 'fresh' };
+  } } });
+  t.mock.method(globalThis, 'fetch', async (_url, options) =>
+    options.headers.Authorization === 'Bearer expired' ? new Response('', { status: 401 }) : new Response('opened'));
+  const read = () => client.getAttachment('https://t.sharepoint.com/sites/demo', '/sites/demo/example.docx');
+  const first = await read();
+  assert.equal(first.success, false);
+  assert.doesNotMatch(first.error, /private provider/);
+  assert.equal((await read()).success, true);
+  assert.equal(attempts, 3);
+});
+
+test('a rejected attachment read retries once with its ETag and a denied read never retries', async (t) => {
+  for (const status of [401, 403]) {
+    const { client, renewals } = signedClient();
+    const fetchMock = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      assert.equal(options.headers['If-Match'], '"v2"');
+      return new Response('', { status });
+    });
+    const result = await client.getAttachment('https://t.sharepoint.com/sites/a', '/sites/a/spec', '"v2"');
+    assert.equal(result.status, status);
+    assert.equal(fetchMock.mock.callCount(), status === 401 ? 2 : 1);
+    assert.deepEqual(renewals, status === 401 ? [false, true] : [false]);
+    fetchMock.mock.restore();
+  }
+});
+
+test('a rejected comment is never sent again, even if the next read renews the session', async (t) => {
+  const { client, renewals } = signedClient();
+  const methods = [];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    methods.push(options.method);
+    return options.method === 'POST' ? new Response('', { status: 401 }) : new Response('contents');
+  });
+  const result = await client.postComment({ list: RFQ }, 'Test only');
+  assert.equal(result.status, 401);
+  assert.deepEqual(renewals, [false]);
+  const file = await client.getAttachment('https://example.sharepoint.com/sites/demo', '/sites/demo/example.docx');
+  assert.equal(file.success, true);
+  assert.deepEqual(renewals, [false, true]);
+  assert.deepEqual(methods, ['POST', 'GET']);
+});
+
+test('recording reads use the same single retry for their own SharePoint origin', async (t) => {
+  const { TranscriptClient } = require('../../app/chatService/transcripts');
+  const { client, renewals } = signedClient(TranscriptClient);
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.method, 'GET');
+    return options.headers.Authorization === 'Bearer old' ? new Response('', { status: 401 }) : Response.json({ value: [] });
+  });
+  const recordings = await client.listTranscripts({ siteUrl: 'https://t-my.sharepoint.com/personal/user', driveId: 'D', itemId: 'I' });
+  assert.equal(recordings.success, true);
+  assert.deepEqual(renewals, [false, true]);
+});
+
 test('a same-name replacement changes the review and a stale download fails', async (t) => {
   let etag = '"file-1"';
   t.mock.method(SharePointTokens.prototype, 'get', async () => ({ success: true, token: 'fixture' }));

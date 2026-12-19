@@ -5,7 +5,9 @@ with the Teams token.
 
 - `token.js`: `SharePointTokens`, one bearer token per SharePoint origin from
   `teamsForLinuxReactHandler.acquireToken(origin)`, cached until five minutes before expiry.
-  Used by meeting transcripts and list items.
+  Meeting transcripts, list items and files share the same read path. On HTTP 401,
+  concurrent reads share a silent renewal for that origin and can retry once.
+  A rejected comment is never retried. HTTP 403 leaves the permission decision in place.
 - `listItems.js`: `ListItemClient.getItem({ list, id, siteUrl })` reads one list item's columns
   (`FieldValuesAsText`), comments and attachment names. `getAttachment` returns an attachment's
   bytes (25 MB limit). Every call is a GET. The MCP tool is `sharepoint_list_item`
