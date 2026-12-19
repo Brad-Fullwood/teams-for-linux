@@ -11,6 +11,18 @@ const DEFAULT_PORT = 3041;
 const SEND_PATH = '/send';
 const MAX_BODY_BYTES = 256 * 1024;
 const MIN_SECRET_BYTES = 32;
+// An HMAC authenticates the local client. Only the person at this desktop can approve a comment.
+async function reviewComment({ target, body }) {
+  const { dialog } = require('electron');
+  const item = new URL(target);
+  item.hash = '';
+  const answer = await dialog.showMessageBox({
+    type: 'question', buttons: ['Cancel', 'Accept quote and post'], defaultId: 0, cancelId: 0,
+    title: 'SharePoint comment', message: `Post this comment on item ${item.searchParams.get('ID')}?`,
+    detail: `${item.href}\n\n${body}`, noLink: true,
+  });
+  return answer.response === 1;
+}
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /**
@@ -47,6 +59,8 @@ class SendService {
   #senders;
   #now;
   #attachmentRoots;
+  #review;
+  #reviewing = false;
 
   /**
    * @param {object} [options]
@@ -57,7 +71,8 @@ class SendService {
    * @param {() => number} [options.now] - Clock in milliseconds
    * @param {string[]} [options.attachmentRoots] - Folders mail_create_draft may attach from (tests)
    */
-  constructor({ secretPath = DEFAULT_SECRET_PATH, port = DEFAULT_PORT, secret, senders, now = Date.now, attachmentRoots = ATTACHMENT_ROOTS } = {}) {
+  constructor({ secretPath = DEFAULT_SECRET_PATH, port = DEFAULT_PORT, secret, senders, now = Date.now, attachmentRoots = ATTACHMENT_ROOTS, review = reviewComment } = {}) {
+    this.#review = review;
     this.#attachmentRoots = attachmentRoots;
     this.#secretPath = secretPath;
     this.#port = port;
@@ -128,7 +143,7 @@ class SendService {
       teams: (request) => sendTeamsMessage({ chatServiceClient, getDisplayName }, request),
       mail: (request) => sendMailReply({ graphApiClient, outlookTokens }, request),
       draft: (request) => createMailDraft({ graphApiClient }, request),
-      comment: (request) => (listItemClient ? postListComment({ listItemClient }, request) : { status: 501, error: 'SharePoint list client missing' }),
+      comment: (request) => (listItemClient ? postListComment({ listItemClient, now: this.#now }, request) : { status: 501, error: 'SharePoint list client missing' }),
     };
   }
 
@@ -140,8 +155,7 @@ class SendService {
   async handle(request) {
     const result = await this.#check(request);
     const tool = TOOLS.has(request?.tool) ? request.tool : 'unknown';
-    const target = typeof request?.target === 'string' ? request.target.slice(0, 30) : '';
-    logger.info('[SEND] Send request', { tool, status: result.status, target });
+    logger.info('[SEND] Send request', { tool, status: result.status });
     if (result.status === 200) {
       const body = { ok: true, id: result.id ?? null };
       if (result.webLink) body.webLink = result.webLink;
@@ -171,7 +185,20 @@ class SendService {
         const { to, cc = [], subject, body, reply_to_message_id: replyTo } = request;
         return await this.#senders.draft({ to, cc, subject, body, replyTo, attachments: attachments.map(({ name, bytes }) => ({ name, bytes })) });
       }
-      if (request.tool === 'sharepoint_post_comment') return await this.#senders.comment(request);
+      if (request.tool === 'sharepoint_review_comment') {
+        if (this.#reviewing) return { status: 409, error: 'Another comment is being reviewed' };
+        // An invisible suffix, control code or oversized dialog must not conceal a second instruction.
+        if (request.body.length > 1800 || /[\p{Cf}\p{Cc}]/u.test(request.body.replaceAll('\n', ''))) return { status: 400, error: 'Use short, plain comment text' };
+        this.#reviewing = true;
+        try {
+          const exact = Object.freeze({ target: request.target, body: request.body, expiry: request.expiry });
+          if (await this.#review(exact) !== true) return { status: 403, error: 'Comment cancelled' };
+          if (Math.floor(this.#now() / 1000) >= exact.expiry) return { status: 409, error: 'Comment expired' };
+          return await this.#senders.comment(exact);
+        } finally {
+          this.#reviewing = false;
+        }
+      }
       return request.tool === 'teams_send_message' ? await this.#senders.teams(request) : await this.#senders.mail(request);
     } catch (error) {
       return { status: 502, error: error.message };

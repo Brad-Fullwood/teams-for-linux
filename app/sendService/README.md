@@ -80,3 +80,10 @@ a token.
 `tests/unit/sendService.test.js`: HMAC against a vector computed in Python, expiry window, nonce reuse,
 rate cap, HTML conversion, recipient parsing, both sends and the draft (attachment allowlist, traversal, two Graph calls and no send) against stubbed `fetch` and clients, the HTTP
 layer, secret file checks, and the guard that keeps this module out of `app/mcp` and `app/chatService`.
+
+## List comments
+
+Only `sharepoint_review_comment` is accepted. The signed target includes the item
+revision as `#review=<hex>`. See [ADR 035](../../docs-site/docs/development/adr/035-personal-list-review.md).
+The native Cancel button is the default. A missing dialog, modified source or expired
+request cannot result in a comment. The former direct comment request is rejected.

@@ -3,10 +3,26 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { locateItem, commentText, itemFields, parseMentions } = require('../../app/sharePoint/listItems');
+const { locateItem, commentText, commentRecord, itemFields, parseMentions } = require('../../app/sharePoint/listItems');
 const { registerListTools } = require('../../app/mcp/tools/lists');
 
 const RFQ = 'https://example.sharepoint.com/sites/Requests/Lists/RFQs/DispForm.aspx?ID=1193&commentId=3&e=x';
+
+test('list reader keeps reply ids, identities, unresolved markers and structured cursors', async () => {
+  const reply = commentRecord({ id: 3, text: '@mention{0} and @mention{1}', mentions: { results: [{ name: 'Brad', email: 'b@example.org', id: 2 }] } }, '1');
+  assert.equal(reply.parent, '1');
+  assert.equal(reply.mentions[0].email, 'b@example.org');
+  assert.equal(reply.text, '@Brad and @mention{1}');
+  assert.equal(reply.unresolved, true);
+  const tools = {};
+  const sample = { comments: [reply], attachments: [], revision: 'a'.repeat(64) };
+  registerListTools({ registerTool: (n, s, h) => { tools[n] = h; } }, {
+    getPage: async ({ before }) => ({ success: true, data: { next: before - 5 } }),
+    getItem: async () => ({ success: true, data: sample }),
+  });
+  assert.deepEqual(JSON.parse((await tools.sharepoint_list_items({ list: RFQ, before: 50 })).content[0].text), { next: 45 });
+  assert.deepEqual(JSON.parse((await tools.sharepoint_list_item({ list: RFQ, structured: true })).content[0].text), sample);
+});
 
 test('a DispForm URL gives the site, the list by server path and the id', () => {
   assert.deepEqual(locateItem({ list: RFQ }), {

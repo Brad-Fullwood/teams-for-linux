@@ -18,6 +18,8 @@
 
 ## Active Themes
 
+- [Local confirmation for list comments](../adr/035-personal-list-review.md) protects personal approval in the signed service.
+
 Current status is tracked via the linked GitHub labels. This section serves as an orientation map, not a real-time tracker.
 
 - **Stability and Reliability**: auth recovery, network error scoping, media permission handling, drag-and-drop file uploads (restore `File.path` Electron now strips, [#2679](https://github.com/IsmaelMartinez/teams-for-linux/pull/2679)). Live: [bug](https://github.com/IsmaelMartinez/teams-for-linux/issues?q=is%3Aissue+is%3Aopen+label%3Abug).

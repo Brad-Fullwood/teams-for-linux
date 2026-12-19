@@ -13,6 +13,17 @@ const errorResult = (text) => ({ isError: true, content: [{ type: 'text', text }
  */
 function registerListTools(server, lists) {
   if (!lists) return;
+  server.registerTool('sharepoint_list_items', {
+    title: 'Read a page of SharePoint list items',
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    description: 'JSON list items, newest id first, including multi-person ids and the signed-in site user. Pass next as before for the next page.',
+    inputSchema: { list: z.string().url().max(2000), before: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) },
+  }, async (where) => {
+    try {
+      const page = await lists.getPage(where);
+      return page.success ? { content: [{ type: 'text', text: JSON.stringify(page.data) }] } : errorResult(page.error);
+    } catch (error) { return errorResult(error.message); }
+  });
   server.registerTool('sharepoint_list_item', {
     title: 'Read a SharePoint list item',
     annotations: { readOnlyHint: true, destructiveHint: false },
@@ -22,9 +33,10 @@ function registerListTools(server, lists) {
       id: z.number().int().min(1).optional().describe('Item id; taken from ?ID= in the URL when left out'),
       siteUrl: z.string().url().optional().describe('Site URL, needed only when list is a title'),
       download: z.boolean().default(false).describe('Save the attachments'),
+      structured: z.boolean().default(false).describe('Return JSON with revision, comment and reply ids, mention identities, gaps and attachment URLs'),
       saveDir: z.string().optional().describe('Where attachments go; defaults to a new temporary directory'),
     },
-  }, async ({ list, id, siteUrl, download = false, saveDir }) => {
+  }, async ({ list, id, siteUrl, download = false, saveDir, structured = false }) => {
     let result;
     try {
       result = await lists.getItem({ list, id, siteUrl });
@@ -55,6 +67,7 @@ function registerListTools(server, lists) {
         }
       }
     }
+    if (structured) return { content: [{ type: 'text', text: JSON.stringify(item) }] };
     const lines = [`Item ${item.id} on ${item.siteUrl}`, '', '## Columns'];
     for (const [k, v] of Object.entries(item.fields)) lines.push(`- ${k}: ${v.includes('\n') ? `\n  ${v.trim().replaceAll('\n', '\n  ')}` : v}`);
     lines.push('', `## Comments (${item.comments.length})`);

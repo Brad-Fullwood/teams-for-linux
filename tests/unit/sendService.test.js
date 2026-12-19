@@ -8,7 +8,7 @@ const path = require('node:path');
 
 const { approvalToken, NonceStore, RateLimiter, checkShape, checkApproval, resolveAttachment, readAttachments, sha256Hex } = require('../../app/sendService/gate');
 const { textToHtml, parseRecipient, parseRecipients } = require('../../app/sendService/format');
-const { checkTarget, scopesOf, sendTeamsMessage, sendMailReply, createMailDraft } = require('../../app/sendService/senders');
+const { checkTarget, scopesOf, sendTeamsMessage, sendMailReply, createMailDraft, postListComment } = require('../../app/sendService/senders');
 const { SendService, loadSecret } = require('../../app/sendService');
 const ChatServiceClient = require('../../app/chatService');
 
@@ -250,6 +250,7 @@ describe('SendService', () => {
 		sent = [];
 		service = new SendService({
 			port: 0,
+			review: async (r) => r.body === '@[Grace Example](g@a.co) scoping would be 1 day',
 			secret: KEY,
 			now: () => NOW_S * 1000,
 			senders: {
@@ -283,16 +284,37 @@ describe('SendService', () => {
 	});
 
 	it('posts an approved list item comment once and refuses a changed text or a target that is not a list item', async () => {
-		const target = 'https://t.sharepoint.com/sites/a/Lists/RFQs/DispForm.aspx?ID=1193';
-		const request = signed({ tool: 'sharepoint_post_comment', target, body: '@[Grace Example](g@a.co) scoping would be 1 day' });
+		const target = 'https://t.sharepoint.com/sites/a/Lists/RFQs/DispForm.aspx?ID=1193#review=' + 'a'.repeat(64);
+		const request = signed({ tool: 'sharepoint_review_comment', target, body: '@[Grace Example](g@a.co) scoping would be 1 day' });
+		assert.strictEqual((await post(signed({ tool: 'sharepoint_post_comment', target, body: request.body }))).status, 400);
+		assert.strictEqual((await post(signed({ tool: request.tool, target, body: 'declined', nonce: '0000000000000001' }))).status, 403);
 		assert.deepStrictEqual(await post({ ...request, body: 'other text' }), { status: 403, body: { error: 'approval token does not match' } });
 		assert.deepStrictEqual(await post(request), { status: 200, body: { ok: true, id: '5' } });
 		assert.deepStrictEqual(await post(request), { status: 403, body: { error: 'nonce already used' } });
-		const library = signed({ tool: 'sharepoint_post_comment', target: 'https://t.sharepoint.com/sites/a/Shared%20Documents/x.docx', body: 'x', nonce: '0000000000000002' });
+		const library = signed({ tool: request.tool, target: 'https://t.sharepoint.com/sites/a/Shared%20Documents/x.docx', body: 'x', nonce: '0000000000000002' });
 		assert.strictEqual((await post(library)).status, 400);
-		const outside = signed({ tool: 'sharepoint_post_comment', target: 'https://evil.example/Lists/R/DispForm.aspx?ID=1', body: 'x', nonce: '0000000000000003' });
+		const outside = signed({ tool: request.tool, target: 'https://evil.example/Lists/R/DispForm.aspx?ID=1', body: 'x', nonce: '0000000000000003' });
 		assert.strictEqual((await post(outside)).status, 400);
 		assert.deepStrictEqual(sent, [['comment', target]]);
+	});
+
+	it('rechecks the exact item after confirmation and stops on changed, missing or expired evidence', async () => {
+		const revision = 'b'.repeat(64);
+		const request = { target: 'https://t.sharepoint.com/Lists/RFQs/DispForm.aspx?ID=1#review=' + revision, body: 'Estimate', expiry: NOW_S + 1 };
+		let writes = 0;
+		const data = { revision, errors: {} };
+		const client = { listItemClient: { getItem: async () => ({ success: true, data }),
+			postComment: async () => { writes++; return { success: true, data: { id: 8 } }; } }, now: () => NOW_S * 1000 };
+		assert.strictEqual((await postListComment(client, { ...request, expiry: NOW_S })).status, 409);
+		data.errors = { comments: 'missing' };
+		assert.strictEqual((await postListComment(client, request)).status, 409);
+		data.errors = {};
+		data.revision = 'a'.repeat(64);
+		assert.strictEqual((await postListComment(client, request)).status, 409);
+		assert.strictEqual(writes, 0);
+		data.revision = revision;
+		assert.strictEqual((await postListComment(client, request)).id, '8');
+		assert.strictEqual(writes, 1);
 	});
 
 	it('rejects bad requests before sending anything', async () => {

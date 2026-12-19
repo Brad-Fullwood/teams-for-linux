@@ -1,4 +1,5 @@
 const logger = require('electron-log');
+const { createHash } = require('node:crypto');
 const { SharePointTokens } = require('./token');
 
 const REQUEST_TIMEOUT_MS = 30000;
@@ -53,9 +54,26 @@ function locateItem({ list, id, siteUrl }) {
   return { siteUrl: `${site.origin}${site.pathname.replace(/\/$/, '')}`, listPath: `lists/getbytitle('${encodeURIComponent(quote(list))}')`, id };
 }
 
+const collection = (value) => Array.isArray(value) ? value : value?.results ?? value?.value ?? [];
+const more = (page) => page?.['odata.nextLink'] ?? page?.['@odata.nextLink'] ?? page?.__next;
+function person(p) {
+  return { id: String(p?.id ?? p?.Id ?? ''), name: p?.name ?? p?.title ?? '', email: p?.email ?? p?.Email ?? '', login: p?.loginName ?? '' };
+}
+
+/** Keep the identity and parent even when SharePoint does not expand a marker. */
+function commentRecord(c, parent = '') {
+  const mentions = collection(c.mentions).map(person);
+  const text = commentText(c);
+  return {
+    id: String(c.id ?? ''), parent: String(parent || c.parentId || ''), created: c.createdDate ?? '',
+    author: person(c.author).name, by: person(c.author), text, mentions,
+    unresolved: /@mention\{\d+\}/.test(text), replies: Number(c.replyCount ?? 0),
+  };
+}
+
 /** Comment text with each @mention{n} placeholder replaced by the person's name. */
 function commentText(comment) {
-  const mentions = comment.mentions ?? [];
+  const mentions = collection(comment.mentions);
   return String(comment.text ?? '').replaceAll(/@mention\{(\d+)\}/g, (all, n) => (mentions[Number(n)]?.name ? `@${mentions[Number(n)].name}` : all));
 }
 
@@ -118,6 +136,58 @@ class ListItemClient {
     }
   }
 
+  /** Stable id cursor for comment reconciliation. Modified does not change for a list comment. */
+  async getPage({ list, before, limit = 50 }) {
+    const { siteUrl, listPath } = locateItem({ list, id: 1 });
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || (before !== undefined && (!Number.isSafeInteger(before) || before < 1))) {
+      throw new Error('Invalid list cursor or page size');
+    }
+    const filter = before ? `&$filter=Id%20lt%20${before}` : '';
+    const [items, user] = await Promise.all([
+      this.#get(siteUrl, `web/${listPath}/items?$orderby=Id%20desc&$top=${limit}${filter}`),
+      this.#get(siteUrl, 'web/currentuser?$select=Id,Email,Title'),
+    ]);
+    if (!items.success) return items;
+    if (!user.success) return user;
+    const rows = items.data?.value;
+    if (!Array.isArray(rows) || !user.data?.Id || rows.some((r, i) => !Number.isSafeInteger(r.Id) || r.Id < 1 || r.Id >= (i ? rows[i - 1].Id : (before ?? Infinity)))) {
+      return { success: false, error: 'Incomplete list page or unknown user' };
+    }
+    const next = rows.length === limit || more(items.data) ? rows.at(-1)?.Id : null;
+    return { success: true, data: { rows, next, currentUser: { id: user.data.Id, email: user.data.Email, name: user.data.Title } } };
+  }
+
+  async #comments(siteUrl, item) {
+    const path = `${item}/Comments`;
+    // SharePoint versions differ in whether mentions and replies need an explicit expansion.
+    let page = await this.#get(siteUrl, `${path}?$expand=mentions,replies&$top=100`);
+    if ([400, 404].includes(page.status)) page = await this.#get(siteUrl, `${path}?$top=100`);
+    const result = [];
+    let requests = 0;
+    while (page.success && Array.isArray(page.data?.value)) {
+      for (const c of page.data.value) {
+        const row = commentRecord(c);
+        if (!/^\d+$/.test(row.id)) return { success: false, error: 'Comment has no id' };
+        result.push(row);
+        let replies = collection(c.replies);
+        if (row.replies > replies.length) {
+          if (++requests > 20) return { success: false, error: 'Reply check incomplete' };
+          const reply = await this.#get(siteUrl, `${path}(${row.id})/replies?$top=100`);
+          if (!reply.success) return reply;
+          replies = collection(reply.data);
+          if (more(reply.data) || replies.length < row.replies) return { success: false, error: 'Incomplete replies' };
+        }
+        for (const r of replies) result.push(commentRecord(r, row.id));
+      }
+      const next = more(page.data);
+      if (!next) return { success: true, data: result.sort((a, b) => String(a.created).localeCompare(String(b.created)) || a.id.localeCompare(b.id)) };
+      // Only carry over the query, never the destination of an upstream link.
+      if (++requests > 20) return { success: false, error: 'Comment check incomplete' };
+      page = await this.#get(siteUrl, path + new URL(next, siteUrl).search);
+    }
+    return page.success ? { success: false, error: 'Invalid comment page' } : page;
+  }
+
   /** Fields, comments and attachment names of one item. */
   async getItem(where) {
     const { siteUrl, listPath, id } = locateItem(where);
@@ -125,26 +195,26 @@ class ListItemClient {
     const [values, fields, comments, attachments] = await Promise.all([
       this.#get(siteUrl, `${item}/FieldValuesAsText`),
       this.#get(siteUrl, `web/${listPath}/fields?$select=InternalName,Title,Hidden,FromBaseType`),
-      this.#get(siteUrl, `${item}/Comments`),
+      this.#comments(siteUrl, item),
       this.#get(siteUrl, `${item}/AttachmentFiles`),
     ]);
     if (!values.success) return values;
     const errors = {};
     if (!fields.success) errors.fields = fields.error;
     if (!comments.success) errors.comments = comments.error;
-    if (!attachments.success) errors.attachments = attachments.error;
-    return {
-      success: true,
-      data: {
+    if (!attachments.success || !Array.isArray(attachments.data?.value) || more(attachments.data)) errors.attachments = attachments.error || 'Incomplete attachments';
+    const data = {
         siteUrl,
         id,
         fields: itemFields(values.data, fields.data?.value ?? []),
-        comments: (comments.data?.value ?? []).map((c) => ({ author: c.author?.name ?? '', created: c.createdDate, text: commentText(c), replies: c.replyCount ?? 0 }))
-          .sort((a, b) => String(a.created).localeCompare(String(b.created))),
-        attachments: (attachments.data?.value ?? []).map((a) => ({ name: a.FileName, serverRelativeUrl: a.ServerRelativeUrl })),
+        comments: comments.success ? comments.data : [],
+        attachments: (attachments.data?.value ?? []).map((a) => ({ name: a.FileName, serverRelativeUrl: a.ServerRelativeUrl,
+          url: new URL(siteUrl).origin + String(a.ServerRelativeUrl).split('/').map(encodeURIComponent).join('/') }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
         errors,
-      },
     };
+    data.revision = createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    return { success: true, data };
   }
 
   /**
@@ -169,4 +239,4 @@ class ListItemClient {
   }
 }
 
-module.exports = { ListItemClient, locateItem, commentText, itemFields, parseMentions };
+module.exports = { ListItemClient, locateItem, commentRecord, commentText, itemFields, parseMentions };
