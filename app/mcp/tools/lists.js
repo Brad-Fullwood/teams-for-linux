@@ -54,7 +54,8 @@ function registerListTools(server, lists) {
         return errorResult(`Could not create saveDir (${error.code ?? 'local filesystem error'}).`);
       }
       for (const a of item.attachments) {
-        const bytes = await lists.getAttachment(item.siteUrl, a.serverRelativeUrl);
+        if (a.error) continue;
+        const bytes = await lists.getAttachment(item.siteUrl, a.serverRelativeUrl, a.etag);
         if (!bytes.success) { a.error = bytes.error; continue; }
         // eslint-disable-next-line no-control-regex -- stripping control characters from the file name is the point
         const name = String(a.name).replaceAll(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/[. ]+$/, '') || 'attachment';

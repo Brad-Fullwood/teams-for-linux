@@ -274,7 +274,8 @@ async function postListComment({ listItemClient, now = Date.now }, { target, bod
   const parsed = parseMentions(body);
   if (parsed.error) return { status: 400, error: parsed.error };
   const current = await listItemClient.getItem({ list: target });
-  if (!current.success || Object.keys(current.data.errors).length || new URL(target).hash !== `#review=${current.data.revision}`) {
+  if (!current.success || Object.keys(current.data.errors).length || current.data.attachments?.some(file => file.error || !file.etag)
+      || new URL(target).hash !== `#review=${current.data.revision}`) {
     return { status: 409, error: 'Item changed or could not be checked. Refresh and approve again.' };
   }
   if (expiry <= Math.floor(now() / 1000)) return { status: 409, error: 'Review expired. Nothing posted.' };

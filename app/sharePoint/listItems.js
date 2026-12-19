@@ -10,6 +10,7 @@ const SYSTEM_FIELDS = new Set(['ContentType', 'Attachments', 'Edit', 'LinkTitle'
   '_ComplianceTagUserId', '_IsRecord', 'ComplianceAssetId', 'SelectTitle', 'ID']);
 
 const quote = (value) => String(value).replaceAll("'", "''");
+const fileResource = (serverRelativeUrl) => `web/GetFileByServerRelativePath(decodedurl='${encodeURIComponent(quote(serverRelativeUrl))}')`;
 const MENTION = /@\[([^[\]\n]{1,100})\]\(([^()\s@]+@[^()\s@]+\.[^()\s@]+)\)/g;
 const MAX_MENTIONS = 20;
 
@@ -107,7 +108,7 @@ class ListItemClient {
     this.#tokens.initialize(mainWindow);
   }
 
-  async #get(siteUrl, path, { raw = false, post } = {}) {
+  async #get(siteUrl, path, { raw = false, post, etag } = {}) {
     const auth = await this.#tokens.get(new URL(siteUrl).origin);
     if (!auth.success) return auth;
     const controller = new AbortController();
@@ -115,6 +116,7 @@ class ListItemClient {
     try {
       const headers = { Authorization: `Bearer ${auth.token}`, Accept: 'application/json;odata=nometadata' };
       if (post) headers['Content-Type'] = 'application/json;odata=nometadata';
+      if (etag) headers['If-Match'] = etag;
       const response = await fetch(`${siteUrl}/_api/${path}`, {
         method: post ? 'POST' : 'GET',
         headers,
@@ -127,7 +129,12 @@ class ListItemClient {
         try { message = JSON.parse(await response.text())?.['odata.error']?.message?.value || message; } catch { /* keep the status */ }
         return { success: false, status: response.status, error: message };
       }
-      if (raw) return { success: true, data: Buffer.from(await response.arrayBuffer()) };
+      if (raw) {
+        const returned = response.headers.get('etag');
+        if (etag && returned && etag !== returned) return { success: false, error: 'Attachment changed. Refresh the item.' };
+        if (Number(response.headers.get('content-length')) > MAX_ATTACHMENT_BYTES) return { success: false, error: 'Attachment too large (limit 25 MB)' };
+        return { success: true, data: Buffer.from(await response.arrayBuffer()) };
+      }
       return { success: true, data: await response.json() };
     } catch (error) {
       return { success: false, error: error.name === 'AbortError' ? 'Request timed out' : error.message };
@@ -188,7 +195,7 @@ class ListItemClient {
     return page.success ? { success: false, error: 'Invalid comment page' } : page;
   }
 
-  /** Fields, comments and attachment names of one item. */
+  /** FieldValuesAsText rounds times. The file ETag changes even for a same-name replacement. */
   async getItem(where) {
     const { siteUrl, listPath, id } = locateItem(where);
     const item = `web/${listPath}/items(${id})`;
@@ -206,6 +213,7 @@ class ListItemClient {
     const data = {
         siteUrl,
         id,
+        version: values.data?._UIVersionString ?? values.data?.OData__UIVersionString ?? values.data?.owshiddenversion ?? null,
         fields: itemFields(values.data, fields.data?.value ?? []),
         comments: comments.success ? comments.data : [],
         attachments: (attachments.data?.value ?? []).map((a) => ({ name: a.FileName, serverRelativeUrl: a.ServerRelativeUrl,
@@ -213,6 +221,19 @@ class ListItemClient {
           .sort((a, b) => a.name.localeCompare(b.name)),
         errors,
     };
+    // Only request metadata when reconciling the list. A download is a separate user action.
+    for (let i = 0; i < data.attachments.length; i += 4) {
+      await Promise.all(data.attachments.slice(i, i + 4).map(async (file) => {
+        const info = await this.#get(siteUrl, fileResource(file.serverRelativeUrl) + '?$select=ETag,Length,UniqueId');
+        if (!info.success || !info.data?.ETag || !info.data?.UniqueId) {
+          file.error = 'Could not confirm this attachment version. Refresh before posting.';
+          return;
+        }
+        file.etag = info.data.ETag;
+        file.fileId = info.data.UniqueId;
+        file.size = Number(info.data.Length);
+      }));
+    }
     data.revision = createHash('sha256').update(JSON.stringify(data)).digest('hex');
     return { success: true, data };
   }
@@ -232,8 +253,8 @@ class ListItemClient {
   }
 
   /** Bytes of one attachment, by its server relative URL from getItem. */
-  async getAttachment(siteUrl, serverRelativeUrl) {
-    const result = await this.#get(siteUrl, `web/GetFileByServerRelativePath(decodedurl='${encodeURIComponent(quote(serverRelativeUrl))}')/$value`, { raw: true });
+  async getAttachment(siteUrl, serverRelativeUrl, etag) {
+    const result = await this.#get(siteUrl, fileResource(serverRelativeUrl) + '/$value', { raw: true, etag });
     if (result.success && result.data.length > MAX_ATTACHMENT_BYTES) return { success: false, error: 'Attachment too large (limit 25 MB)' };
     return result;
   }

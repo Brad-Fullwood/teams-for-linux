@@ -5,6 +5,33 @@ const os = require('node:os');
 const path = require('node:path');
 const { locateItem, commentText, commentRecord, itemFields, parseMentions } = require('../../app/sharePoint/listItems');
 const { registerListTools } = require('../../app/mcp/tools/lists');
+const { ListItemClient } = require('../../app/sharePoint/listItems');
+const { SharePointTokens } = require('../../app/sharePoint/token');
+
+test('a same-name replacement changes the review and a stale download fails', async (t) => {
+  let etag = '"file-1"';
+  t.mock.method(SharePointTokens.prototype, 'get', async () => ({ success: true, token: 'fixture' }));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith('/FieldValuesAsText')) return Response.json({ _UIVersionString: '3.0' });
+    if (url.endsWith('/AttachmentFiles')) return Response.json({ value: [{ FileName: 'spec.docx', ServerRelativeUrl: '/sites/a/Lists/R/Attachments/1/spec.docx' }] });
+    if (url.endsWith('/$value')) {
+      assert.equal(options.headers['If-Match'], '"file-1"');
+      return new Response('replacement', { headers: { ETag: etag } });
+    }
+    if (url.includes('GetFileByServerRelativePath')) return Response.json({ ETag: etag, UniqueId: 'file', Length: '25' });
+    return Response.json({ value: [] });
+  });
+  const client = new ListItemClient();
+  const where = { list: 'https://t.sharepoint.com/sites/a/Lists/R/DispForm.aspx?ID=1' };
+  const old = (await client.getItem(where)).data;
+  assert.equal(old.version, '3.0');
+  assert.equal(old.attachments[0].etag, etag);
+  etag = '"file-2"';
+  const fresh = (await client.getItem(where)).data;
+  assert.notEqual(fresh.revision, old.revision);
+  const file = old.attachments[0];
+  assert.equal((await client.getAttachment(old.siteUrl, file.serverRelativeUrl, file.etag)).success, false);
+});
 
 const RFQ = 'https://example.sharepoint.com/sites/Requests/Lists/RFQs/DispForm.aspx?ID=1193&commentId=3&e=x';
 
