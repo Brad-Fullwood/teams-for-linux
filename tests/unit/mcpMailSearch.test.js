@@ -83,6 +83,191 @@ describe('F. mail_search cursor and paging', () => {
   });
 });
 
+describe('Structured mail search', () => {
+  const scope = { query: 'assignment', limit: 2, structured: true, receivedAfter: '2026-12-01T00:00:00Z', receivedBefore: '2026-12-31T00:00:00Z' };
+  const next = n => 'https://graph.microsoft.com/v1.0/me/messages?$search=%22assignment%22&$top=2&$skiptoken=private-' + n;
+  const page = (value, link) => ({ success: true, data: { value, '@odata.nextLink': link } });
+  function fresh(graph, patch = {}) {
+    const handlers = {};
+    registerMailTools({ registerTool: (name, _schema, handler) => { handlers[name] = handler; } }, graph);
+    return handlers.mail_search({ ...scope, ...patch });
+  }
+  function body(reply) {
+    assert.doesNotMatch(reply.content[0].text, /skiptoken|private-|graph\.microsoft/);
+    return JSON.parse(reply.content[0].text);
+  }
+  it('keeps a search at the Graph ceiling partial even when local date filters hide every row', async () => {
+    for (const count of [999, 1000]) {
+      let read = 0;
+      const fetchPage = async () => {
+        const size = Math.min(count - read, 50);
+        const rows = Array.from({ length: size }, () => msg(String(++read), '2026-01-01T00:00:00Z'));
+        return page(rows, read < count ? next(read).replace('$top=2', '$top=50') : undefined);
+      };
+      const graph = { getMailMessages: fetchPage, makeRequest: fetchPage };
+      let result;
+      do {
+        result = body(await fresh(graph, { limit: 50, cursor: result?.nextCursor }));
+        assert.deepEqual(result.messages, []);
+      } while (result.nextCursor);
+      assert.equal(read, count);
+      assert.equal(result.more, count === 1000);
+      assert.equal(result.nextCursor, null);
+    }
+  });
+  it('pages filtered mail search through an empty page and reapplies both bounds on the next request', async () => {
+    const calls = [];
+    const graph = {
+      getMailMessages: async options => {
+        assert.equal(options.search, '"assignment"');
+        assert.equal(options.top, 2);
+        return page([msg('old', '2026-11-30T23:59:59Z')], next(1));
+      },
+      makeRequest: async (url, options) => {
+        calls.push([url, options]);
+        return calls.length === 1
+          ? page([msg('start', scope.receivedAfter), msg('end', scope.receivedBefore)], next(2))
+          : page([msg('last', '2026-12-15T12:30:00Z')]);
+      },
+    };
+    let cursor;
+    for (const [expected, more] of [[[], true], [['start'], true], [['last'], false]]) {
+      const result = body(await fresh(graph, { cursor }));
+      assert.deepEqual(result.messages.map(m => m.id), expected);
+      assert.equal(result.more, more);
+      if (more) assert.match(result.nextCursor, /^page-/);
+      else assert.equal(result.nextCursor, null);
+      cursor = result.nextCursor;
+    }
+    assert.deepEqual(calls.map(([url]) => url), [next(1), next(2)]);
+    assert.ok(calls.every(([, options]) => options.sensitive && options.method === 'GET'));
+  });
+  it('binds single-use cursors to the client, query, limit and both bounds before any read', async () => {
+    let reads = 0;
+    const graph = {
+      getMailMessages: async () => { reads++; return page([], next(1)); },
+      makeRequest: async () => { reads++; return page([]); },
+    };
+    const cursor = body(await fresh(graph)).nextCursor;
+    assert.ok(cursor);
+    for (const patch of [{ query: 'other' }, { limit: 3 }, { receivedAfter: undefined }, { receivedBefore: '2026-12-21' },
+      { structured: false }, { cursor: '' }, { cursor: next(1) }, { cursor: 'page-forged' }]) {
+      assert.equal((await fresh(graph, { cursor, ...patch })).isError, true);
+    }
+    assert.equal((await fresh({ ...graph }, { cursor })).isError, true);
+    assert.equal(reads, 1);
+    const replies = await Promise.all([fresh(graph, { cursor }), fresh(graph, { cursor })]);
+    assert.equal(replies.filter(r => r.isError).length, 1);
+    assert.equal((await fresh(graph, { cursor })).isError, true);
+    assert.equal(reads, 2);
+  });
+  it('keeps a quoted assignment phrase intact across encoded Graph pages and separate tool requests', async () => {
+    const query = '"You have been assigned to Activity"';
+    const args = { query, limit: 50, receivedAfter: undefined, receivedBefore: undefined };
+    const search = '"\\"You have been assigned to Activity\\""';
+    const link = 'https://graph.microsoft.com/v1.0/me/messages?' + new URLSearchParams({ $top: 50, $search: search, $skiptoken: 'a+b/c=' });
+    const graph = {
+      getMailMessages: async options => {
+        assert.equal(options.search, search);
+        assert.equal(options.top, 50);
+        return page([], link);
+      },
+      makeRequest: async url => {
+        assert.equal(url, link);
+        return page([msg('notice', '2026-12-08T14:00:00Z')]);
+      },
+    };
+    const { nextCursor } = body(await fresh(graph, args));
+    const result = body(await fresh(graph, { ...args, cursor: nextCursor }));
+    assert.equal(result.messages[0].id, 'notice');
+    assert.equal(result.nextCursor, null);
+  });
+  it('rejects malformed pages and unsafe search links without disclosing or requesting them', async () => {
+    const malformed = [null, {}, { value: [], more: true }, { value: [], partial: true }, { value: [], truncated: true },
+      { value: [null] }, { value: Array(3).fill(msg('old', '2026-11-30')) }];
+    for (const link of [next(1).replace('graph.microsoft.com', 'example.org'), next(1).replace('me/messages', 'me/events'),
+      next(1).replace('assignment', 'other'), next(1).replace('$top=2', '$top=3'), next(1) + '&$search=other',
+      next(1).split('&$skiptoken')[0], next(1).replace('private-1', ''), next(1).replace('https://', 'https://user@')]) {
+      malformed.push({ value: [], '@odata.nextLink': link });
+    }
+    for (const data of malformed) {
+      const reply = await fresh({ getMailMessages: async () => ({ success: true, data }) });
+      assert.equal(reply.isError, true);
+      assert.doesNotMatch(reply.content[0].text, /skiptoken|private-|graph\.microsoft/);
+    }
+  });
+  it('ends a cycle before any link can be followed twice', async () => {
+    const calls = [];
+    const graph = {
+      getMailMessages: async () => page([], next(1)),
+      makeRequest: async url => { calls.push(url); return page([], calls.length === 1 ? next(2) : next(1)); },
+    };
+    const first = body(await fresh(graph));
+    const second = body(await fresh(graph, { cursor: first.nextCursor }));
+    assert.equal((await fresh(graph, { cursor: second.nextCursor })).isError, true);
+    assert.deepEqual(calls, [next(1), next(2)]);
+  });
+  it('recognises a repeated position even if the service re-encodes or omits the query', async () => {
+    for (const [first, repeated] of [[next(1), '%24skiptoken=private%2D1'], [next(1).replace('$skiptoken=private-1', '$skip=2'), '%24skip=2']]) {
+      let reads = 0;
+      const graph = {
+        getMailMessages: async () => page([], first),
+        makeRequest: async () => { reads++; return page([], 'https://graph.microsoft.com/v1.0/me/messages?' + repeated); },
+      };
+      const cursor = body(await fresh(graph)).nextCursor;
+      assert.equal((await fresh(graph, { cursor })).isError, true);
+      assert.equal(reads, 1);
+    }
+  });
+  it('expires the entire chain from its first page without reading again', async t => {
+    t.mock.timers.enable({ apis: ['Date'] });
+    let reads = 0;
+    const graph = {
+      getMailMessages: async () => page([], next(1)),
+      makeRequest: async () => { reads++; return page([], next(2)); },
+    };
+    const first = body(await fresh(graph));
+    t.mock.timers.tick(29 * 60 * 1000);
+    const second = body(await fresh(graph, { cursor: first.nextCursor }));
+    assert.ok(second.nextCursor);
+    t.mock.timers.tick(60 * 1000);
+    assert.equal((await fresh(graph, { cursor: second.nextCursor })).isError, true);
+    assert.equal(reads, 1);
+  });
+  it('rejects invalid date bounds before reading, and retains authentication failures', async () => {
+    const { handlers, calls } = harness({ searchResult: { success: false, error: 'Failed to acquire token' } });
+    for (const patch of [{ receivedAfter: 'invalid' }, { receivedBefore: 'invalid' }, { receivedBefore: scope.receivedAfter }]) {
+      assert.equal((await handlers.mail_search({ ...scope, ...patch })).isError, true);
+    }
+    assert.equal(calls.length, 0);
+    assert.match((await handlers.mail_search(scope)).content[0].text, /Failed to acquire token/);
+  });
+  it('refuses foreign and changed links in text mode on both receipt and use', async () => {
+    for (const link of [next(1).replace('graph.microsoft.com', 'example.org'), next(1).replace('assignment', 'other'), next(1) + '&$top=3']) {
+      const { handlers, calls } = harness({ searchResult: page([], link) });
+      const args = { ...scope, structured: false };
+      const first = await handlers.mail_search(args);
+      assert.equal(first.isError, true);
+      assert.doesNotMatch(first.content[0].text, /skiptoken|private-/);
+      assert.equal((await handlers.mail_search({ ...args, cursor: link })).isError, true);
+      assert.equal(calls.length, 1);
+    }
+  });
+  it('redacts an upstream error and requires a restart after a failed continuation', async () => {
+    for (const fail of [async url => ({ success: false, status: 400, error: url }), async url => { throw new Error(url); }]) {
+      let reads = 0;
+      const graph = { getMailMessages: async () => page([], next(1)), makeRequest: async url => { reads++; return fail(url); } };
+      const cursor = body(await fresh(graph)).nextCursor;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const reply = await fresh(graph, { cursor });
+        assert.equal(reply.isError, true);
+        assert.doesNotMatch(reply.content[0].text, /skiptoken|private-|graph\.microsoft/);
+      }
+      assert.equal(reads, 1);
+    }
+  });
+});
+
 describe('Outlook backlog paging', () => {
   const scope = { folder: 'inbox', limit: 50, structured: true, sinceDays: 7 };
   const next = (skip) => 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skiptoken=private-' + skip;

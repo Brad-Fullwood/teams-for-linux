@@ -49,6 +49,40 @@ function mailPage(data) {
 
 const structured = z.boolean().optional().describe('Return JSON with message and conversation IDs and full received timestamps');
 
+// Graph can put the search state inside $skiptoken. Check the parts it echoes
+// without rewriting the service URL or reapplying the client-side date bounds.
+function searchLink(next, { search, top }) {
+  if (typeof next !== 'string') throw new Error('Invalid search continuation');
+  const checked = validateNext(next, '/me/messages');
+  const params = new URL(checked).searchParams;
+  for (const [name, expected] of [['$search', search], ['$top', String(top)]]) {
+    if (params.getAll(name).length > 1 || (params.has(name) && params.get(name) !== expected)) throw new Error('Changed search');
+  }
+  const tokens = params.getAll('$skiptoken');
+  const offsets = params.getAll('$skip');
+  if (params.has('$filter') || tokens.length + offsets.length !== 1 ||
+    (tokens.length ? !tokens[0].trim() : !/^[1-9]\d*$/.test(offsets[0]))) throw new Error('Invalid search continuation');
+  return checked;
+}
+
+// The same Graph position may return with a different parameter order or encoding.
+function searchPosition(url) {
+  const params = new URL(url).searchParams;
+  return JSON.stringify([params.get('$skiptoken'), params.get('$skip')]);
+}
+
+async function searchPage(graph, options, url) {
+  let response;
+  try {
+    response = url ? await graph.makeRequest(url, { method: 'GET', sensitive: true }) : await graph.getMailMessages(options);
+  } catch {
+    return { success: false, error: 'Outlook search failed.' };
+  }
+  // Upstream error text can echo the query or private continuation URL.
+  if (response?.success || response?.error === 'Failed to acquire token') return response;
+  return { success: false, status: response?.status, error: 'Outlook search failed.' };
+}
+
 // Graph only accepts $filter together with $orderby=receivedDateTime when the
 // filter's first clause is on receivedDateTime, so every filter starts with one.
 const EPOCH = '1970-01-01T00:00:00Z';
@@ -138,27 +172,38 @@ function registerMailTools(server, graph) {
       query: z.string().min(1),
       structured,
       limit: z.number().int().min(1).max(50).default(20),
-      cursor: z.string().optional().describe('Continue into the next page from a previous result\'s "more: cursor" value'),
+      cursor: z.string().min(1).optional().describe('With structured=true, pass the previous nextCursor once with the same query, limit and dates, even after an empty page. In text mode pass the "more: cursor" value.'),
       receivedAfter: z.string().optional().describe('ISO date; drop messages received before this (applied to this page only)'),
       receivedBefore: z.string().optional().describe('ISO date; drop messages received on/after this (applied to this page only)'),
     },
-  }, async ({ query, limit, cursor, receivedAfter, receivedBefore, structured: asJson }) => {
-    let result;
-    if (cursor) {
-      let validated;
+  }, async ({ query, limit = 20, cursor, receivedAfter, receivedBefore, structured: asJson }) => {
+    const after = receivedAfter === undefined ? null : Date.parse(receivedAfter);
+    const before = receivedBefore === undefined ? null : Date.parse(receivedBefore);
+    const options = { search: '"' + query.replaceAll('"', '\\"') + '"', top: limit, select: LIST_SELECT };
+    let result, next;
+    if (asJson) {
+      if (Number.isNaN(after) || Number.isNaN(before) || (after != null && before != null && after >= before)) {
+        return toolResult({ success: false, error: 'Invalid search date range.' });
+      }
+      const scope = ['mail_search', query, limit, receivedAfter, receivedBefore];
+      result = await readPage(graph, scope, cursor, url => searchPage(graph, options, url), data => {
+        if (!Array.isArray(data.value) || data.value.length > limit || data.value.some(m => !m?.id)) throw new Error('Invalid mail page');
+        const next = data['@odata.nextLink'];
+        return next == null ? null : searchLink(next, options);
+      }, { singleUse: true, position: searchPosition, resultLimit: 1000 });
+    } else {
       try {
-        validated = validateNext(cursor, '/me/messages');
+        const validated = cursor === undefined ? undefined : searchLink(cursor, options);
+        result = await searchPage(graph, options, validated);
+        if (result.success && result.data?.['@odata.nextLink'] != null) {
+          next = searchLink(result.data['@odata.nextLink'], options);
+          if (validated && searchPosition(validated) === searchPosition(next)) return toolResult(invalidPage());
+        }
       } catch {
         return { isError: true, content: [{ type: 'text', text: 'Invalid or expired cursor.' }] };
       }
-      result = await graph.makeRequest(validated);
-    } else {
-      const escaped = query.replaceAll('"', String.raw`\"`);
-      result = await graph.getMailMessages({ search: `"${escaped}"`, top: limit, select: LIST_SELECT });
     }
     if (!result.success) return toolResult(result, () => '');
-    const after = receivedAfter ? new Date(receivedAfter).getTime() : null;
-    const before = receivedBefore ? new Date(receivedBefore).getTime() : null;
     const items = (result.data?.value ?? []).filter((m) => {
       if (!Number.isFinite(after) && !Number.isFinite(before)) return true;
       const received = new Date(m.receivedDateTime).getTime();
@@ -167,7 +212,6 @@ function registerMailTools(server, graph) {
       if (Number.isFinite(before) && received >= before) return false;
       return true;
     });
-    const next = result.data?.['@odata.nextLink'];
     if (asJson) return toolResult(result, () => mailPage({ ...result.data, value: items }));
     return toolResult({ success: true, data: items }, (data) => {
       const lines = [];

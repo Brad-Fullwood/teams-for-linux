@@ -10,7 +10,7 @@ const invalidPage = () => ({ success: false, error: 'Invalid or incomplete page.
 
 // Graph and Teams provide complete service URLs. Keep them on the client that
 // received them, across the per-request MCP servers. Never cache message bodies.
-async function readPage(client, scope, cursor, fetchPage, continuation) {
+async function readPage(client, scope, cursor, fetchPage, continuation, { singleUse = false, position = url => url, resultLimit } = {}) {
   const pages = continuations.get(client) ?? new Map();
   continuations.set(client, pages);
   const now = Date.now();
@@ -18,6 +18,8 @@ async function readPage(client, scope, cursor, fetchPage, continuation) {
   const query = digest(JSON.stringify(scope));
   const prior = pages.get(cursor);
   if (cursor !== undefined && prior?.query !== query) return invalidPage();
+  // Redeem before the await so concurrent requests cannot follow a search link twice.
+  if (singleUse && prior) pages.delete(cursor);
   const response = await fetchPage(prior?.url);
   if (!response?.success) return response;
   const data = response.data;
@@ -28,17 +30,23 @@ async function readPage(client, scope, cursor, fetchPage, continuation) {
   } catch {
     return invalidPage();
   }
+  // Graph message search can silently stop at its service limit. Count the
+  // original hits before per-page filters, without retaining the message data.
+  const count = resultLimit ? (prior?.count ?? 0) + data.value.length : 0;
+  if (resultLimit && count >= resultLimit) {
+    return { success: true, data: { ...data, truncated: true, nextCursor: null } };
+  }
   if (url == null) {
     if (data.more) return invalidPage();
     return { success: true, data: { ...data, nextCursor: null } };
   }
   const seen = new Set(prior?.seen);
-  const key = digest(url);
+  const key = digest(position(url));
   if (seen.has(key) || seen.size >= 256) return invalidPage();
   seen.add(key);
   const nextCursor = 'page-' + randomUUID();
   if (pages.size >= 256) pages.delete(pages.keys().next().value);
-  pages.set(nextCursor, { query, url, seen, expires: prior?.expires ?? now + TTL });
+  pages.set(nextCursor, { query, url, seen, count, expires: prior?.expires ?? now + TTL });
   return { success: true, data: { ...data, nextCursor } };
 }
 const enc = (s) => encodeURIComponent(s).replaceAll("'", '%27');
