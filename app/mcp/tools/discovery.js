@@ -4,6 +4,43 @@ const { randomUUID, createHash } = require('node:crypto');
 // Kept outside the per-request MCP server. Cursors expire and cannot supply URLs.
 const searches = new Map();
 const TTL = 30 * 60 * 1000;
+const continuations = new WeakMap();
+const digest = value => createHash('sha256').update(value).digest('hex');
+const invalidPage = () => ({ success: false, error: 'Invalid or incomplete page. Restart this read with the same filters.' });
+
+// Graph and Teams provide complete service URLs. Keep them on the client that
+// received them, across the per-request MCP servers. Never cache message bodies.
+async function readPage(client, scope, cursor, fetchPage, continuation) {
+  const pages = continuations.get(client) ?? new Map();
+  continuations.set(client, pages);
+  const now = Date.now();
+  for (const [key, page] of pages) if (page.expires <= now) pages.delete(key);
+  const query = digest(JSON.stringify(scope));
+  const prior = pages.get(cursor);
+  if (cursor !== undefined && prior?.query !== query) return invalidPage();
+  const response = await fetchPage(prior?.url);
+  if (!response?.success) return response;
+  const data = response.data;
+  if (!data || data.error || data.isError || data.ok === false || data.partial || data.truncated) return invalidPage();
+  let url;
+  try {
+    url = continuation(data);
+  } catch {
+    return invalidPage();
+  }
+  if (url == null) {
+    if (data.more) return invalidPage();
+    return { success: true, data: { ...data, nextCursor: null } };
+  }
+  const seen = new Set(prior?.seen);
+  const key = digest(url);
+  if (seen.has(key) || seen.size >= 256) return invalidPage();
+  seen.add(key);
+  const nextCursor = 'page-' + randomUUID();
+  if (pages.size >= 256) pages.delete(pages.keys().next().value);
+  pages.set(nextCursor, { query, url, seen, expires: prior?.expires ?? now + TTL });
+  return { success: true, data: { ...data, nextCursor } };
+}
 const enc = (s) => encodeURIComponent(s).replaceAll("'", '%27');
 const result = (data, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
 const failure = (r) => r.status === 403 ? 'Access denied (HTTP 403)' : r.status === 401 ? 'Authentication required (HTTP 401)' : `Request failed${r.status ? ` (HTTP ${r.status})` : ''}`;
@@ -126,4 +163,4 @@ function registerDiscoveryTools(server, graph) {
     return result({ items, complete: !next && !state.errors.length, cursor: next, searchedLibraries: state.libraries.size, errors: state.errors, scope: siteId ? 'all site libraries' : folderUrl ? 'folder hierarchy' : 'accessible indexed files; follow project sites to verify coverage' });
   });
 }
-module.exports = { registerDiscoveryTools, validateNext };
+module.exports = { registerDiscoveryTools, validateNext, readPage, invalidPage };

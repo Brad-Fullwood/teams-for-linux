@@ -213,6 +213,74 @@ describe('E. channel threads', () => {
   });
 });
 
+describe('Teams backlog paging', () => {
+  const { registerTeamsTools } = require('../../app/mcp/tools/teams');
+  function request(client) {
+    const handlers = {};
+    registerTeamsTools({ registerTool: (name, schema, handler) => { handlers[name] = handler; } }, client, null);
+    return handlers;
+  }
+  const scope = { limit: 2, structured: true, paged: true };
+  const chatId = '19:alpha@thread.v2';
+  const base = 'https://uk.ng.msg.teams.microsoft.com/v1/users/ME/conversations';
+  const link = base + '/' + encodeURIComponent(chatId) + '/messages?cursor=private';
+  const message = id => ({ id, messagetype: 'Text', composetime: '2026-12-16T11:00:00Z', imdisplayname: 'A', content: 'Hello' });
+  const conv = id => ({ id, threadProperties: { threadType: 'meeting', topic: 'Workshop' }, lastMessage: message('1') });
+  it('keeps a continuation even on a page made empty by chat filters', async () => {
+    const calls = [];
+    const backwardLink = base + '?page=private';
+    const client = { getConversations: async (size, cursor) => {
+      calls.push([size, cursor]);
+      return { success: true, data: cursor ? { conversations: [conv(chatId)] } :
+        { conversations: [{ id: 'notification', threadProperties: { threadType: 'stream' } }], _metadata: { backwardLink } } };
+    } };
+    const args = { ...scope, kinds: ['meeting'] };
+    const a = await request(client).teams_list_chats(args);
+    assert.doesNotMatch(a.content[0].text, /private/);
+    const page = JSON.parse(a.content[0].text);
+    assert.deepEqual(page.chats, []);
+    assert.equal(page.more, true);
+    assert.ok(page.nextCursor);
+    const next = { ...args, cursor: page.nextCursor };
+    assert.equal((await request(client).teams_list_chats({ ...next, kinds: ['chat'] })).isError, true);
+    const end = JSON.parse((await request(client).teams_list_chats(next)).content[0].text);
+    assert.equal(end.chats[0].chatId, chatId);
+    assert.equal(end.more, false);
+    assert.equal(end.nextCursor, null);
+    assert.deepEqual(calls, [[2, undefined], [2, backwardLink]]);
+  });
+  it('fetches each raw page without skipping a sliced message and binds the chat and filters', async () => {
+    const calls = [];
+    const client = { getMessages: async (id, opts) => {
+      calls.push([id, opts.pageSize, opts.cursor]);
+      return { success: true, data: opts.cursor ? { messages: [message('1')] } :
+        { messages: [message('3'), message('2')], _metadata: { backwardLink: link } } };
+    } };
+    const args = { ...scope, chatId, sinceDays: 7, maxChars: 1000 };
+    const a = await request(client).teams_get_chat_messages(args);
+    assert.doesNotMatch(a.content[0].text, /private/);
+    const page = JSON.parse(a.content[0].text);
+    assert.ok(page.nextCursor);
+    assert.deepEqual(page.messages.map(m => m.messageId), ['2', '3']);
+    const next = { ...args, cursor: page.nextCursor };
+    for (const patch of [{ chatId: 'another' }, { sinceDays: 1 }, { maxChars: 200 }, { limit: 1 }, { cursor: link }, { structured: false }]) {
+      assert.equal((await request(client).teams_get_chat_messages({ ...next, ...patch })).isError, true);
+    }
+    const end = JSON.parse((await request(client).teams_get_chat_messages(next)).content[0].text);
+    assert.deepEqual(end.messages.map(m => m.messageId), ['1']);
+    assert.equal(end.more, false);
+    assert.equal(end.nextCursor, null);
+    assert.deepEqual(calls, [[chatId, 2, undefined], [chatId, 2, link]]);
+  });
+  it('rejects missing arrays, wrong paths and oversized service pages', async () => {
+    for (const data of [{}, { messages: [], _metadata: { backwardLink: link.replace('alpha', 'beta') } },
+      { messages: [message('3'), message('2'), message('1')] }, { messages: null }]) {
+      const response = await request({ getMessages: async () => ({ success: true, data }) }).teams_get_chat_messages({ ...scope, chatId });
+      assert.equal(response.isError, true);
+    }
+  });
+});
+
 describe('Read-only source references', () => {
   function register(transcripts) {
     const { registerTeamsTools } = require('../../app/mcp/tools/teams');

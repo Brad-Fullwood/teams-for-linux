@@ -87,6 +87,14 @@ Use `teams_download_image` to save an original image using the existing Teams se
 The download is GET-only, limited to HTTPS Teams AMS object URLs, refuses redirects,
 checks the image MIME type, and limits the response to 25 MB. It never exposes the session token.
 
+## Reading a busy inbox or chat history
+
+1. Set `structured: true` on `mail_list_messages`. For `teams_list_chats` and `teams_get_chat_messages`, also set `paged: true`.
+2. While `more` is true, pass the returned `nextCursor` as `cursor` on the same tool with the same filters, limit and folder or chat. Each Teams page covers one full service page. Filters can leave that page empty even when another page follows. Messages within a chat page are oldest first. Each subsequent page contains older messages.
+3. Stop on `more: false` and `nextCursor: null`. An error or missing cursor leaves the read incomplete. Restart the read if the client restarts or the cursor expires after 30 minutes.
+
+The connector keeps service links in memory. The structured cursor contains neither the link nor the mail or chat content. Existing text output and non-paged chat reads keep their previous behaviour.
+
 ## Richer chat message rendering
 
 `teams_get_chat_messages` accepts `maxChars` (default 2000, min 200, max 20000) to control how much of each message body is kept; this replaces what used to be a fixed 2000-character cut.

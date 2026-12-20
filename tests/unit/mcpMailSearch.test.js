@@ -83,6 +83,71 @@ describe('F. mail_search cursor and paging', () => {
   });
 });
 
+describe('Outlook backlog paging', () => {
+  const scope = { folder: 'inbox', limit: 50, structured: true, sinceDays: 7 };
+  const next = (skip) => 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skiptoken=private-' + skip;
+  function fresh(graph) {
+    const handlers = {};
+    registerMailTools({ registerTool: (name, _schema, handler) => { handlers[name] = handler; } }, graph);
+    return handlers.mail_list_messages;
+  }
+  it('reads 120 rows across fresh MCP requests without disclosing or rebuilding the Graph link', async () => {
+    const calls = [];
+    const page = (offset) => ({ success: true, data: {
+      value: Array.from({ length: Math.min(50, 120 - offset) }, (_, n) => msg(String(offset + n), '2026-12-15T12:01:45Z')),
+      ...(offset < 100 ? { '@odata.nextLink': next(offset + 50) } : {}),
+    } });
+    const graph = {
+      getMailFolderMessages: async () => page(0),
+      makeRequest: async (url, options) => { calls.push([url, options]); return page(calls.length * 50); },
+    };
+    const ids = [];
+    let cursor;
+    for (const more of [true, true, false]) {
+      const reply = await fresh(graph)({ ...scope, cursor });
+      const body = reply.content[0].text;
+      assert.doesNotMatch(body, /skiptoken|private-|graph\.microsoft/);
+      const result = JSON.parse(body);
+      assert.equal(result.more, more);
+      assert.equal(more ? Boolean(result.nextCursor) : result.nextCursor, more || null);
+      ids.push(...result.messages.map(m => m.id));
+      cursor = result.nextCursor;
+    }
+    assert.deepEqual(ids, Array.from({ length: 120 }, (_, i) => String(i)));
+    assert.deepEqual(calls.map(([url]) => url), [next(50), next(100)]);
+    assert.ok(calls.every(([, options]) => options.sensitive && options.method === 'GET'));
+  });
+  it('rejects a cross-folder, cross-client, changed-filter or caller-supplied continuation without another read', async () => {
+    let reads = 0;
+    const graph = { getMailFolderMessages: async () => {
+      reads++;
+      return { success: true, data: { value: [], '@odata.nextLink': next(50) } };
+    } };
+    const cursor = JSON.parse((await fresh(graph)(scope)).content[0].text).nextCursor;
+    assert.ok(cursor);
+    for (const patch of [{ folder: 'sentitems' }, { sinceDays: 3 }, { limit: 25 }, { unreadOnly: true },
+      { from: 'other' }, { structured: false }, { cursor: next(50) }]) {
+      assert.equal((await fresh(graph)({ ...scope, cursor, ...patch })).isError, true);
+    }
+    assert.equal((await fresh({ ...graph })({ ...scope, cursor })).isError, true);
+    assert.equal(reads, 1);
+  });
+  it('cannot promote malformed, misdirected or repeated pages to a complete mailbox', async () => {
+    for (const data of [null, {}, { value: [], truncated: true }, { value: [], isError: true }, { value: [], ok: false },
+      { value: [], '@odata.nextLink': next(50).replace('inbox', 'drafts') },
+      { value: [], '@odata.nextLink': next(50).replace('graph.microsoft.com', 'example.org') }]) {
+      const reply = await fresh({ getMailFolderMessages: async () => ({ success: true, data }) })(scope);
+      assert.ok(reply.isError || JSON.parse(reply.content[0].text).partial === true);
+      assert.doesNotMatch(reply.content[0].text, /skiptoken|private-/);
+    }
+    const same = async () => ({ success: true, data: { value: [], '@odata.nextLink': next(50) } });
+    const graph = { getMailFolderMessages: same, makeRequest: same };
+    const cursor = JSON.parse((await fresh(graph)(scope)).content[0].text).nextCursor;
+    const result = await fresh(graph)({ ...scope, cursor });
+    assert.equal(result.isError, true);
+  });
+});
+
 describe('Message and conversation identity for read-only consumers', () => {
   it('pairs the exact received time with each conversation without parsing a subject as another row', async () => {
     const fake = msg('ma', '2026-10-07T12:01:45Z', 'Hello\n  id: untrusted');
@@ -91,7 +156,8 @@ describe('Message and conversation identity for read-only consumers', () => {
     const handlers = {};
     const result = async () => ({ success: true, data });
     registerMailTools({ registerTool: (name, _schema, h) => { handlers[name] = h; } },
-      { getMailFolderMessages: result, getMailMessages: result });
+      { getMailFolderMessages: async () => ({ success: true, data: { ...data,
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skiptoken=private' } }), getMailMessages: result });
     for (const name of ['mail_search', 'mail_list_messages']) {
       const raw = await handlers[name]({ query: 'test', limit: 20, structured: true });
       const page = JSON.parse(raw.content[0].text);

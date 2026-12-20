@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { docxToText, xlsxBufferToText, fileError, MAX_DOWNLOAD_BYTES } = require('./files');
 const { pdfToolResult, pptxToText } = require('./documents');
-const { validateNext } = require('./discovery');
+const { validateNext, readPage, invalidPage } = require('./discovery');
 const { htmlToText, truncate, formatDate, isoDaysAgo, odataString, toolResult, personName, personAddress } = require('./format');
 
 const LIST_SELECT = 'id,subject,from,toRecipients,receivedDateTime,isRead,flag,bodyPreview,hasAttachments,importance,conversationId,webLink';
@@ -37,6 +37,7 @@ function renderMessageList(data) {
 function mailPage(data) {
   return JSON.stringify({
     more: Boolean(data?.truncated || data?.['@odata.nextLink']),
+    nextCursor: data?.nextCursor,
     messages: (data?.value ?? []).map(m => ({
       id: m.id, when: m.receivedDateTime, conversation: m.conversationId,
       sender: personName(m.from) + personAddress(m.from), subject: m.subject || '(no subject)',
@@ -81,12 +82,24 @@ function registerMailTools(server, graph) {
       from: z.string().optional().describe('Sender email address or a fragment of the sender display name'),
       sinceDays: z.number().int().min(1).max(365).optional().describe('Only messages received within the last N days'),
       subjectContains: z.string().optional(),
+      cursor: z.string().min(1).optional().describe('With structured=true, pass nextCursor from the previous page with the same folder and filters.'),
       structured,
     },
   }, async (args) => {
     const options = { top: args.limit, select: LIST_SELECT, orderby: 'receivedDateTime desc', filter: buildMailFilter(args) };
-    const result = await graph.getMailFolderMessages(args.folder, options);
-    return toolResult(result, args.structured ? mailPage : renderMessageList);
+    const { folder = 'inbox', limit = 25, sinceDays, unreadOnly = false, flaggedOnly = false, from, subjectContains, cursor } = args;
+    const first = () => graph.getMailFolderMessages(folder, options);
+    if (!args.structured) return toolResult(cursor === undefined ? await first() : invalidPage(), renderMessageList);
+    const scope = ['mail', folder, limit, sinceDays, unreadOnly, flaggedOnly, from, subjectContains];
+    const result = await readPage(graph, scope, cursor,
+      url => url ? graph.makeRequest(url, { method: 'GET', sensitive: true }) : first(),
+      data => {
+        if (!Array.isArray(data.value) || data.value.length > limit) throw new Error('Invalid mail page');
+        const next = data['@odata.nextLink'];
+        if (next == null) return null;
+        return validateNext(next, '/me/mailFolders/' + encodeURIComponent(folder) + '/messages');
+      });
+    return toolResult(result, mailPage);
   });
 
   server.registerTool('mail_get_message', {

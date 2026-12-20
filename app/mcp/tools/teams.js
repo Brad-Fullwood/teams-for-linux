@@ -1,5 +1,6 @@
 const { z } = require('zod');
 const { htmlToText, truncate, formatDate, isoDaysAgo, toolResult } = require('./format');
+const { readPage, invalidPage } = require('./discovery');
 const { formatTranscript } = require('../../chatService/transcripts');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -419,6 +420,21 @@ function selectConversations(list, { kinds, unreadOnly }) {
 }
 
 const kindsSchema = z.array(z.enum(['chat', 'meeting', 'channel', 'notes'])).default(['chat', 'meeting']);
+const paged = z.boolean().optional().describe('With structured=true, read one whole service page. Pass nextCursor with unchanged filters, including after empty pages.');
+
+// ChatServiceClient checks its regional origin. Also bind the continuation to
+// this exact conversation. A sliced overfetch would silently skip unread rows.
+function chatLink(data, limit, chatId) {
+  const items = chatId === undefined ? data.conversations : data.messages;
+  if (!Array.isArray(items) || items.length > limit) throw new Error('Invalid chat page');
+  const next = data._metadata?.backwardLink;
+  if (next == null) return null;
+  const url = new URL(next);
+  const path = '/v1/users/ME/conversations' + (chatId === undefined ? '' : '/' + chatId + '/messages');
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.port ||
+      decodeURIComponent(url.pathname) !== path) throw new Error('Invalid chat link');
+  return url.href;
+}
 
 /**
  * Register read-only Teams tools backed by the Teams chat service.
@@ -460,15 +476,20 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       unreadOnly: z.boolean().default(false),
       cursor: z.string().optional().describe('Continue into less recently active conversations from a previous result'),
       structured,
+      paged,
     },
-  }, async ({ limit, kinds, unreadOnly, cursor, structured: asJson }) => {
+  }, async ({ limit, kinds, unreadOnly, cursor, structured: asJson, paged: paging }) => {
+    if ((paging && !asJson) || (!paging && cursor?.startsWith('page-'))) return toolResult(invalidPage(), () => '');
     // Streams and other kinds are filtered client-side, so fetch well beyond `limit`.
-    const result = await chat.getConversations(Math.max(limit * 3, 100), cursor);
+    const result = paging ? await readPage(chat, ['chats', limit, kinds, unreadOnly], cursor,
+      url => chat.getConversations(limit, url), data => chatLink(data, limit)) :
+      await chat.getConversations(Math.max(limit * 3, 100), cursor);
     if (!result.success) return toolResult(result, () => '');
     const selected = selectConversations(result.data?.conversations ?? [], { kinds, unreadOnly }).slice(0, limit);
     await resolvePartnerNames(selected, graph);
     return toolResult(result, (data) => {
       if (asJson) return JSON.stringify({
+        ...(paging ? { more: Boolean(data.nextCursor), nextCursor: data.nextCursor } : {}),
         chats: selected.map(c => ({ chatId: c.id, kind: kindOf(c), chat: chatLabel(c),
           last: c.lastMessage ? messageRow(c.lastMessage, c.id, 1300) : null })),
       });
@@ -489,16 +510,21 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       cursor: z.string().optional().describe('Continue into older messages from a previous result'),
       maxChars: z.number().int().min(200).max(20_000).default(2000).describe('Maximum characters kept per message body'),
       structured,
+      paged,
     },
-  }, async ({ chatId, limit, sinceDays, cursor, maxChars, structured: asJson }) => {
+  }, async ({ chatId, limit, sinceDays, cursor, maxChars, structured: asJson, paged: paging }) => {
+    if ((paging && !asJson) || (!paging && cursor?.startsWith('page-'))) return toolResult(invalidPage(), () => '');
     // Member/topic/picture events share the feed with real messages; fetch extra so `limit` means content.
     const options = { pageSize: Math.min(limit * 2, 200), cursor };
     if (sinceDays) options.startTime = Date.now() - sinceDays * 86_400_000;
-    const result = await chat.getMessages(chatId, options);
+    const result = paging ? await readPage(chat, ['messages', chatId, limit, sinceDays, maxChars], cursor,
+      url => chat.getMessages(chatId, { ...options, pageSize: limit, cursor: url }), data => chatLink(data, limit, chatId)) :
+      await chat.getMessages(chatId, options);
     if (!result.success) return toolResult(result, () => '');
     const messages = (result.data?.messages ?? []).filter(isContentMessage).slice(0, limit).reverse();
     if (asJson) return toolResult(result, data => JSON.stringify({
       messages: messages.map(m => messageRow(m, chatId, maxChars)),
+      nextCursor: data?.nextCursor,
       more: Boolean(data?._metadata?.backwardLink || (data?.messages ?? []).filter(isContentMessage).length > limit),
     }));
     await resolveReactionNames(messages, graph);
