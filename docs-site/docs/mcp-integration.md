@@ -17,7 +17,7 @@ Typical prompts once connected:
 - The server lives inside the Teams for Linux main process. Mail comes from Microsoft Graph through the existing [Graph API integration](development/adr/030-graph-api-teams-session-token.md); Teams conversations come from the same chat service the Teams web client uses. Both reuse the signed-in session, so there is **no app registration, no extra consent and no credentials to store**.
 - It listens on `http://127.0.0.1:<port>/mcp` only. Requests from non-loopback origins are rejected. An optional bearer token can be required.
 - **Every tool is a `GET`.** Nothing can send a message, mark anything as read, or change anything. Unit tests enforce this.
-- Nothing is cached to disk; each tool call goes to Graph.
+- SharePoint list reads use SharePoint REST through the same Teams session. List results stay in memory.
 
 ## Configuration
 
@@ -74,8 +74,29 @@ Any MCP client that supports Streamable HTTP can connect the same way.
 | `calendar_list_events` | Outlook calendar events for a date range in local time, recurring meetings expanded, with all-day, tentative and cancelled markers, organiser and Teams link |
 | `calendar_get_event` | One event with attendees and their responses, and the agenda as plain text |
 | `files_shared_with_me` | Documents people shared with you |
+| `sharepoint_list_items` | SharePoint list items by descending ID or RFQ field changes in time order |
 | `files_get_content` | Read a shared Word, Excel, PDF, PowerPoint or text file; images saved to disk |
 | `triage_digest` | Unread and flagged mail plus chats waiting on you, grouped by person |
+
+## Reading changes to an RFQ list
+
+Call `sharepoint_list_items` with the SharePoint list URL and an inclusive UTC start time.
+
+```json
+{
+  "list": "https://example.sharepoint.com/sites/Requests/Lists/RFQs/AllItems.aspx",
+  "modifiedSince": "2026-12-01T09:00:00Z",
+  "limit": 50
+}
+```
+
+Each page includes the signed-in site user, the original start time for that call and up to
+200 rows. Read the oldest changes first. For the next page, pass the same list URL and both
+values from `next`, preserving the timestamp exactly. The `afterId` value separates items
+changed at the same instant. Stop when `next` is `null`.
+
+To scan for comments, omit `modifiedSince` and `afterId` and pass the numeric `next` value
+as `before`. Adding a comment leaves the item's modification time unchanged.
 
 ## Troubleshooting
 

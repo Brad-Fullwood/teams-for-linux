@@ -60,6 +60,7 @@ claude mcp add --transport http --scope user teams http://127.0.0.1:3040/mcp --h
 | `calendar_list_events` | Outlook calendar events for a date range in local time, recurring meetings expanded, with all-day, tentative and cancelled markers, organiser and Teams link |
 | `calendar_get_event` | One event with attendees and their responses, and the agenda as plain text |
 | `files_shared_with_me` | Documents shared with you on OneDrive/SharePoint |
+| `sharepoint_list_items` | [SharePoint list pages](../sharePoint/README.md#paging-list-items) by descending ID or RFQ changes since a UTC timestamp |
 | `files_get_content` | Text of a shared Word, Excel, PDF, PowerPoint or plain-text file from its link; images saved to disk |
 | `triage_digest` | Unread and flagged mail plus chats awaiting a reply, grouped by person, oldest first |
 

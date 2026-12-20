@@ -1,5 +1,6 @@
 const logger = require('electron-log');
 const { createHash } = require('node:crypto');
+const { z } = require('zod');
 const { SharePointTokens } = require('./token');
 
 const REQUEST_TIMEOUT_MS = 30000;
@@ -57,6 +58,70 @@ function locateItem({ list, id, siteUrl }) {
 
 const collection = (value) => Array.isArray(value) ? value : value?.results ?? value?.value ?? [];
 const more = (page) => page?.['odata.nextLink'] ?? page?.['@odata.nextLink'] ?? page?.__next;
+
+const utcStamp = z.iso.datetime().min(20);
+const siteId = z.number().int().positive();
+const changeUser = z.object({ Id: siteId, Email: z.string().trim().min(1), Title: z.string().trim().min(1) });
+// Project only the RFQ fields, even when SharePoint includes extra metadata.
+const changeRow = z.object({
+  Id: siteId, Title: z.string().nullish(), Client: z.string().nullish(), State: z.string().nullish(),
+  Progress: z.union([z.string(), z.number()]).nullish(), Description: z.string().nullish(),
+  AssignedTo0Id: z.array(siteId).nullish(), EditorId: siteId.nullish(), Editor: z.object({ Title: z.string().nullable() }).nullish(),
+  Created: utcStamp, Modified: utcStamp,
+});
+const CHANGE_FIELDS = Object.keys(changeRow.shape).map(field => field === 'Editor' ? 'Editor/Title' : field).join(',');
+
+function changeQuery(modifiedSince, afterId, limit) {
+  const time = `datetime'${modifiedSince}'`;
+  const filter = afterId === undefined ? `Modified ge ${time}` : `(Modified gt ${time} or (Modified eq ${time} and Id gt ${afterId}))`;
+  return `$select=${CHANGE_FIELDS}&$expand=Editor&$orderby=Modified%20asc,Id%20asc&$top=${limit}&$filter=${encodeURIComponent(filter)}`;
+}
+
+// Date.parse drops sub-millisecond changes. Validated UTC strings have fixed
+// width through the seconds. Ignore only trailing zeroes in their fractions.
+function orderStamp(stamp) {
+  const [seconds, fraction = ''] = stamp.slice(0, -1).split('.');
+  return `${seconds}.${fraction.replace(/0+$/, '')}`;
+}
+
+function changesPage(items, user, { siteUrl, modifiedSince, afterId, limit }) {
+  const failed = [items, user].find(reply => !reply.success);
+  if (failed) {
+    const status = Number.isInteger(failed.status) ? ` (HTTP ${failed.status})` : '';
+    return { success: false, error: `SharePoint change request failed${status}. Check access in Teams.` };
+  }
+  const incomplete = { success: false, error: 'Incomplete or unordered SharePoint change page or unknown user' };
+  const siteUser = changeUser.safeParse(user.data);
+  const page = items.data;
+  if (!siteUser.success || !Array.isArray(page?.value) || page.value.length > limit) return incomplete;
+  if ([page, user.data].some(data => data.error || data['odata.error'] || (data.truncated !== undefined && data.truncated !== false))) return incomplete;
+  if (page.count !== undefined && page.count !== page.value.length) return incomplete;
+  const link = more(page);
+  if (link != null) {
+    const target = typeof link === 'string' && URL.parse(link, siteUrl);
+    if (!page.value.length || !target?.search || target.origin !== new URL(siteUrl).origin || target.username || target.password) return incomplete;
+  }
+  const rows = [];
+  const ids = new Set();
+  let previous = orderStamp(modifiedSince);
+  let previousId = afterId ?? 0;
+  for (const item of page.value) {
+    const parsed = changeRow.safeParse(item);
+    if (!parsed.success) return incomplete;
+    const row = parsed.data;
+    const modified = orderStamp(row.Modified);
+    if (ids.has(row.Id) || orderStamp(row.Created) > modified || modified < previous || (modified === previous && row.Id <= previousId)) return incomplete;
+    previous = modified;
+    previousId = row.Id;
+    ids.add(row.Id);
+    rows.push(row);
+  }
+  const { Id: id, Email: email, Title: name } = siteUser.data;
+  // The upstream link signals another page. Never return or follow its URL.
+  const next = rows.length === limit || link ? { modifiedSince: rows.at(-1).Modified, afterId: previousId } : null;
+  return { success: true, data: { modifiedSince, currentUser: { id, email, name }, rows, next } };
+}
+
 function person(p) {
   return { id: String(p?.id ?? p?.Id ?? ''), name: p?.name ?? p?.title ?? '', email: p?.email ?? p?.Email ?? '', login: p?.loginName ?? '' };
 }
@@ -108,7 +173,7 @@ class ListItemClient {
     this.#tokens.initialize(mainWindow);
   }
 
-  async #get(siteUrl, path, { raw = false, post, etag } = {}) {
+  async #get(siteUrl, path, { raw = false, post, etag, complete = false } = {}) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -135,6 +200,10 @@ class ListItemClient {
         try { message = JSON.parse(await response.text())?.['odata.error']?.message?.value || message; } catch { /* keep the status */ }
         return { success: false, status: response.status, error: message };
       }
+      if (complete && (response.status === 206 || response.headers.has('content-range'))) {
+        await response.body?.cancel();
+        return { success: false, error: 'Incomplete SharePoint response' };
+      }
       if (raw) {
         const returned = response.headers.get('etag');
         if (etag && returned && etag !== returned) return { success: false, error: 'Attachment changed. Refresh the item.' };
@@ -149,17 +218,25 @@ class ListItemClient {
     }
   }
 
-  /** Stable id cursor for comment reconciliation. Modified does not change for a list comment. */
-  async getPage({ list, before, limit = 50 }) {
+  /** Comments keep their descending id scan because adding a comment leaves Modified unchanged. */
+  async getPage({ list, before, modifiedSince, afterId, limit = 50 }) {
     const { siteUrl, listPath } = locateItem({ list, id: 1 });
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || (before !== undefined && (!Number.isSafeInteger(before) || before < 1))) {
       throw new Error('Invalid list cursor or page size');
     }
+    const changes = modifiedSince !== undefined;
+    if (changes && /[?#]/.test(siteUrl)) throw new Error('Invalid SharePoint site path');
+    if ((changes && (before !== undefined || !utcStamp.safeParse(modifiedSince).success))
+        || (afterId !== undefined && (!changes || !siteId.safeParse(afterId).success))) {
+      throw new Error('Invalid change cursor. Use modifiedSince in UTC and an optional positive afterId, without before.');
+    }
     const filter = before ? `&$filter=Id%20lt%20${before}` : '';
+    const query = changes ? changeQuery(modifiedSince, afterId, limit) : `$orderby=Id%20desc&$top=${limit}${filter}`;
     const [items, user] = await Promise.all([
-      this.#get(siteUrl, `web/${listPath}/items?$orderby=Id%20desc&$top=${limit}${filter}`),
-      this.#get(siteUrl, 'web/currentuser?$select=Id,Email,Title'),
+      this.#get(siteUrl, `web/${listPath}/items?${query}`, { complete: changes }),
+      this.#get(siteUrl, 'web/currentuser?$select=Id,Email,Title', { complete: changes }),
     ]);
+    if (changes) return changesPage(items, user, { siteUrl, modifiedSince, afterId, limit });
     if (!items.success) return items;
     if (!user.success) return user;
     const rows = items.data?.value;

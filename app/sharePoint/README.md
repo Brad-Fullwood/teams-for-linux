@@ -16,8 +16,26 @@ with the Teams token.
   the gated send service calls it (`sharepoint_review_comment` in `app/sendService/`), so the MCP stays
   read-only.
 
-Use `sharepoint_list_items` for descending site list IDs. Continue with the returned
-`next` value as `before`. The structured form of `sharepoint_list_item` includes a
+## Paging list items
+
+`sharepoint_list_items` uses `ListItemClient.getPage` with an HTTPS SharePoint list URL.
+Both modes use the existing Teams sign-in and return `currentUser` with `id`, `email` and
+`name`. The default page size is 50 and the maximum is 200.
+
+- For a descending scan, pass the numeric `next` value as `before`. Keep this scan for
+  comment reconciliation because a new comment leaves `Modified` unchanged.
+- For RFQ field changes, pass `modifiedSince` as a UTC RFC3339 timestamp ending in `Z`.
+  The first page includes that instant. Rows are ordered by `Modified` then `Id`, both
+  ascending. The reply echoes the exact `modifiedSince` and includes `rows` and `next`.
+  Pass both `next.modifiedSince` and `next.afterId` to the next call. This skips the
+  IDs already read at the boundary. Keep the same list URL and omit `before`.
+
+Change pages request only `Id`, `Title`, `Client`, `State`, `Progress`, `Description`,
+`AssignedTo0Id`, `EditorId`, `Editor/Title`, `Created` and `Modified`. A full page can
+lead to one final empty page. Stop at `next: null`. If a read fails or the signed-in
+user changes, keep the previous checkpoint and retry the window with the original user.
+
+The structured form of `sharepoint_list_item` includes a
 revision, reply parents, identity objects, unresolved markers and direct file links.
 Treat a partial result as an evidence gap. The only write path for list comments
 requires [a local review](../../docs-site/docs/development/adr/035-personal-list-review.md).

@@ -16,8 +16,14 @@ function registerListTools(server, lists) {
   server.registerTool('sharepoint_list_items', {
     title: 'Read a page of SharePoint list items',
     annotations: { readOnlyHint: true, destructiveHint: false },
-    description: 'JSON list items, newest id first, including multi-person ids and the signed-in site user. Pass next as before for the next page.',
-    inputSchema: { list: z.string().url().max(2000), before: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) },
+    description: 'JSON list items and signed-in site user. Default is newest Id first, with next as before. For RFQ field changes use modifiedSince, oldest first, then pass both fields from next. Adding a comment does not change Modified.',
+    inputSchema: {
+      list: z.string().url().max(2000),
+      before: z.number().int().positive().optional().describe('Exclusive Id for descending pages. Omit with modifiedSince.'),
+      modifiedSince: z.iso.datetime().min(20).optional().describe('Inclusive UTC RFC3339 timestamp ending in Z. Keep the exact value from next.'),
+      afterId: z.number().int().positive().optional().describe('Only with modifiedSince. Skip through this Id at that timestamp.'),
+      limit: z.number().int().min(1).max(200).default(50),
+    },
   }, async (where) => {
     try {
       const page = await lists.getPage(where);
