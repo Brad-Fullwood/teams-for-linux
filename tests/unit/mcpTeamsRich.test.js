@@ -272,6 +272,23 @@ describe('Teams backlog paging', () => {
     assert.equal(end.nextCursor, null);
     assert.deepEqual(calls, [[chatId, 2, undefined], [chatId, 2, link]]);
   });
+  it('accepts a continuation that names the user by account id, and no other user path', async () => {
+    const read = (from, to) => request({
+      getConversations: async () => ({ success: true, data: { conversations: [conv(chatId)], _metadata: { backwardLink: (base + '?syncState=private').replace(from, to) } } }),
+      getMessages: async () => ({ success: true, data: { messages: [message('1')], _metadata: { backwardLink: link.replace(from, to) } } }),
+    });
+    const user = '8:orgid:00000000-0000-4000-8000-000000000001';
+    for (const name of [user, encodeURIComponent(user)]) {
+      const handlers = read('/ME/', `/${name}/`);
+      for (const result of [await handlers.teams_list_chats({ ...scope, kinds: ['meeting'] }), await handlers.teams_get_chat_messages({ ...scope, chatId })]) {
+        assert.notEqual(result.isError, true);
+        assert.equal(JSON.parse(result.content[0].text).more, true);
+      }
+    }
+    for (const name of ['8:orgid:not-an-id', `${user}/other`, 'someone']) {
+      assert.equal((await read('/ME/', `/${name}/`).teams_list_chats({ ...scope, kinds: ['meeting'] })).isError, true);
+    }
+  });
   it('rejects missing arrays, wrong paths and oversized service pages', async () => {
     for (const data of [{}, { messages: [], _metadata: { backwardLink: link.replace('alpha', 'beta') } },
       { messages: [message('3'), message('2'), message('1')] }, { messages: null }]) {

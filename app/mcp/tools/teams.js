@@ -430,9 +430,11 @@ function chatLink(data, limit, chatId) {
   const next = data._metadata?.backwardLink;
   if (next == null) return null;
   const url = new URL(next);
-  const path = '/v1/users/ME/conversations' + (chatId === undefined ? '' : '/' + chatId + '/messages');
+  // Teams names the signed-in user in the link as ME or as 8:orgid:<guid>.
+  const path = decodeURIComponent(url.pathname).replace(/^\/v1\/users\/8:orgid:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\//i, '/v1/users/ME/');
+  const expected = '/v1/users/ME/conversations' + (chatId === undefined ? '' : '/' + chatId + '/messages');
   if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.port ||
-      decodeURIComponent(url.pathname) !== path) throw new Error('Invalid chat link');
+      path !== expected) throw new Error('Invalid chat link');
   return url.href;
 }
 
