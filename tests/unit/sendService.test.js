@@ -8,7 +8,7 @@ const path = require('node:path');
 
 const { approvalToken, NonceStore, RateLimiter, checkShape, checkApproval, resolveAttachment, readAttachments, sha256Hex } = require('../../app/sendService/gate');
 const { textToHtml, parseRecipient, parseRecipients } = require('../../app/sendService/format');
-const { checkTarget, scopesOf, sendTeamsMessage, sendMailReply, createMailDraft, postListComment } = require('../../app/sendService/senders');
+const { checkTarget, scopesOf, sendTeamsMessage, sendMailReply, createMailDraft, discardMailDraft, postListComment } = require('../../app/sendService/senders');
 const { SendService, loadSecret } = require('../../app/sendService');
 const ChatServiceClient = require('../../app/chatService');
 
@@ -360,6 +360,75 @@ describe('send secret file', () => {
 		const service = new SendService({ secretPath: path.join(dir, 'missing'), port: 0 });
 		await service.initialize({ graphApiClient: {}, chatServiceClient: {} });
 		assert.strictEqual(service.address(), null);
+	});
+});
+
+describe('mail_discard_draft', () => {
+	const ID = 'AAMkOLDDRAFT0001=';
+	const token = (scp = 'Mail.Read Mail.ReadWrite') => ({ graphApiClient: { acquireToken: async () => ({ success: true, token: fakeJwt({ scp }) }) } });
+	const message = { id: ID, subject: 'Report', isDraft: true, parentFolderId: 'DRAFTS' };
+	const run = async (first, { drafts = response(200, { id: 'DRAFTS' }), move = response(201, { id: 'AAMkDELETED=' }), deps = token(), subject = 'Report' } = {}) => {
+		const stub = withFetch((url) => (url.includes('/move') ? move : url.includes('/mailFolders/') ? drafts : first));
+		try {
+			return { result: await discardMailDraft(deps, { target: ID, body: subject }), calls: stub.calls };
+		} finally {
+			stub.restore();
+		}
+	};
+
+	it('reads the draft, then moves it to Deleted Items and never deletes it for good', async () => {
+		const { result, calls } = await run(response(200, message));
+		assert.deepStrictEqual(result, { status: 200, id: 'AAMkDELETED=' });
+		assert.deepStrictEqual(calls.map((c) => c.init.method), ['GET', 'GET', 'POST']);
+		assert.strictEqual(calls[2].url, 'https://graph.microsoft.com/v1.0/me/messages/AAMkOLDDRAFT0001%3D/move');
+		assert.deepStrictEqual(calls[2].body, { destinationId: 'deleteditems' });
+	});
+
+	it('moves nothing unless the message is an unsent draft in Drafts with the expected subject', async () => {
+		const refused = [
+			[response(200, { ...message, isDraft: false }), 409, 'the message is not an unsent draft'],
+			[response(200, { ...message, isDraft: undefined }), 409, 'the message is not an unsent draft'],
+			[response(200, { ...message, parentFolderId: 'ARCHIVE' }), 409, 'the draft is not in the Drafts folder'],
+			[response(200, { ...message, subject: 'Report v2' }), 409, 'the draft has a different subject'],
+			[response(404, { error: { message: 'gone' } }), 404, 'the draft is no longer in the mailbox'],
+			[response(500, {}), 502, 'Graph HTTP 500'],
+			[response(200, ''), 409, 'the message is not an unsent draft'],
+		];
+		for (const [first, status, error] of refused) {
+			const { result, calls } = await run(first);
+			assert.deepStrictEqual(result, { status, error });
+			assert.ok(calls.every((c) => c.init.method === 'GET'), error);
+		}
+		const noFolder = await run(response(200, { ...message, parentFolderId: undefined }), { drafts: response(200, {}) });
+		assert.strictEqual(noFolder.result.status, 409);
+		const readOnly = await run(response(200, message), { deps: token('Mail.Read') });
+		assert.strictEqual(readOnly.result.status, 501);
+		assert.strictEqual(readOnly.calls.length, 0);
+	});
+
+	it('passes on a refused move', async () => {
+		const { result } = await run(response(200, message), { move: response(403, { error: { message: 'denied' } }) });
+		assert.deepStrictEqual(result, { status: 502, error: 'Graph HTTP 403: denied' });
+	});
+
+	it('needs an approval for this id and subject, and has its own hourly cap', async () => {
+		const seen = [];
+		const service = new SendService({
+			secret: KEY, now: () => NOW_S * 1000,
+			senders: { discard: async (request) => { seen.push(request); return { status: 200, id: 'D' }; }, teams: async () => ({ status: 200, id: 'T' }) },
+		});
+		const nonce = (n) => n.toString(16).padStart(16, '0');
+		const request = (n) => signed({ tool: 'mail_discard_draft', target: ID, body: 'Report', nonce: nonce(n) });
+		for (const change of [{ target: 'AAMkOTHERDRAFT01=' }, { body: 'Other' }, { tool: 'mail_send_reply', to: ['a@b.co'] }]) {
+			assert.strictEqual((await service.handle({ ...request(99), ...change })).status, 403, JSON.stringify(change));
+		}
+		assert.strictEqual((await service.handle({ ...request(99), target: '48:notes' })).status, 400);
+		for (let n = 0; n < 10; n++) assert.strictEqual((await service.handle(request(n))).status, 200);
+		assert.deepStrictEqual((await service.handle(request(10))).body, { error: 'discard limit reached (10 an hour)' });
+		assert.strictEqual((await service.handle(request(0))).status, 403);
+		assert.strictEqual((await service.handle(signed({ tool: 'teams_send_message', target: '48:notes', body: 'hi', nonce: nonce(200) }))).status, 200);
+		assert.strictEqual(seen.length, 10);
+		assert.deepStrictEqual(seen[0], { target: ID, body: 'Report' });
 	});
 });
 

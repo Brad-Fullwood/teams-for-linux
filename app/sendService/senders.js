@@ -11,6 +11,7 @@ const NOTES_TO_SELF = '48:notes';
 const CHAT_ID = /^19:[^\s/?#;@]+@[a-z0-9.]+$/i;
 const MAIL_ID = /^[A-Za-z0-9+/=_-]{16,512}$/;
 const GRAPH_MESSAGES_URL = 'https://graph.microsoft.com/v1.0/me/messages';
+const GRAPH_DRAFTS_FOLDER_URL = 'https://graph.microsoft.com/v1.0/me/mailFolders/drafts';
 // Graph takes a fileAttachment of up to 3 MB in one POST. Larger files need an upload session.
 const MAX_DRAFT_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 const MAX_DRAFT_TOTAL_BYTES = 10 * 1024 * 1024;
@@ -269,6 +270,43 @@ async function createMailDraft(deps, { to, cc = [], subject, body, replyTo, atta
   return { status: 200, id: draft.id, webLink: draft.webLink };
 }
 
+/**
+ * Move one unsent draft from Drafts to Deleted Items, where it can be recovered. Reads the message first and
+ * refuses anything that is not an unsent draft in the Drafts folder with exactly the expected subject. Calls no
+ * permanent delete. Uses the Graph token only.
+ * @param {{graphApiClient: object}} deps
+ * @param {{target: string, body: string}} request - target is the Graph message id, body the expected subject
+ * @returns {Promise<{status: number, id?: string, error?: string}>} id is the message's id in Deleted Items
+ */
+async function discardMailDraft(deps, { target, body: expectedSubject }) {
+  const graphToken = await deps.graphApiClient.acquireToken();
+  if (!graphToken?.success || !graphToken.token) return { status: 502, error: `no Graph token (${graphToken?.error || 'unknown'})` };
+  if (!scopesOf(graphToken.token).has('Mail.ReadWrite')) return { status: 501, error: 'discard not available: the Graph token has no Mail.ReadWrite' };
+
+  const headers = { Authorization: `Bearer ${graphToken.token}`, 'Content-Type': 'application/json', Accept: 'application/json' };
+  const call = async (url, method, payload) => {
+    const response = await fetch(url, { method, headers, body: payload === undefined ? undefined : JSON.stringify(payload), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    return { ok: response.ok, status: response.status, data: await readJson(response) };
+  };
+  const url = `${GRAPH_MESSAGES_URL}/${encodeURIComponent(target)}`;
+  try {
+    const message = await call(`${url}?$select=id,subject,isDraft,parentFolderId`, 'GET');
+    if (message.status === 404) return { status: 404, error: 'the draft is no longer in the mailbox' };
+    if (!message.ok) return upstreamError('Graph', message.status, message.data);
+    if (message.data?.isDraft !== true) return { status: 409, error: 'the message is not an unsent draft' };
+    const drafts = await call(`${GRAPH_DRAFTS_FOLDER_URL}?$select=id`, 'GET');
+    if (!drafts.ok) return upstreamError('Graph', drafts.status, drafts.data);
+    if (!drafts.data?.id || message.data.parentFolderId !== drafts.data.id) return { status: 409, error: 'the draft is not in the Drafts folder' };
+    if (message.data.subject !== expectedSubject) return { status: 409, error: 'the draft has a different subject' };
+    const moved = await call(`${url}/move`, 'POST', { destinationId: 'deleteditems' });
+    if (!moved.ok) return upstreamError('Graph', moved.status, moved.data);
+    return { status: 200, id: moved.data?.id ?? null };
+  } catch (error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') return { status: 504, error: 'discard timed out, check Drafts before trying again' };
+    return { status: 502, error: error.message };
+  }
+}
+
 /** Post one comment on a SharePoint list item. target is the item's DispForm URL, body the text with @[Name](email) mentions. */
 async function postListComment({ listItemClient, now = Date.now }, { target, body, expiry }) {
   const parsed = parseMentions(body);
@@ -284,4 +322,4 @@ async function postListComment({ listItemClient, now = Date.now }, { target, bod
   return { status: 200, id: result.data.id === null ? null : String(result.data.id) };
 }
 
-module.exports = { postListComment, jwtClaims, scopesOf, checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, OutlookTokenSource, NOTES_TO_SELF };
+module.exports = { postListComment, jwtClaims, scopesOf, checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, discardMailDraft, OutlookTokenSource, NOTES_TO_SELF };

@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const TOOLS = new Set(['teams_send_message', 'mail_send_reply', 'mail_create_draft', 'sharepoint_review_comment']);
+const TOOLS = new Set(['teams_send_message', 'mail_send_reply', 'mail_create_draft', 'mail_discard_draft', 'sharepoint_review_comment']);
 const WORK_ASSISTANT = path.join(os.homedir(), 'Projects', 'Personal', 'work-assistant');
 /** mail_create_draft attaches files from these folders only, compared after symlinks are resolved. */
 const ATTACHMENT_ROOTS = [path.join(WORK_ASSISTANT, 'attachments'), path.join(WORK_ASSISTANT, 'tmp')];
@@ -20,6 +20,7 @@ const sha256Hex = (data) => createHash('sha256').update(data, typeof data === 's
 /**
  * The text the approval HMAC signs.
  * Sends: tool \n target \n sha256hex(body) \n expiry \n nonce.
+ * mail_discard_draft uses the same lines: target is the draft's Graph id and body its exact subject.
  * mail_create_draft: tool \n sha256hex(to joined by \n) \n sha256hex(cc joined by \n) \n sha256hex(subject)
  * \n "reply:" + reply_to_message_id (only when the request has one) \n sha256hex(body) \n count of attachments \n sha256hex(bytes) of each attachment in request order
  * (no lines when there are none) \n expiry \n nonce.

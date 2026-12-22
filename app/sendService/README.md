@@ -70,6 +70,15 @@ it uploads, so a file changed after approval, or files in another order, fail wi
 `draft <id> created with <k-1> of <n> attachments: ...`. It returns `id` and `webLink`, and never calls a
 send endpoint or the Outlook token.
 
+## Discarding a draft
+
+`mail_discard_draft` takes `target` (the draft's Graph id) and `body` (the draft's exact subject), signed like a
+send. `discardMailDraft` reads the message and the Drafts folder, and answers 409 unless the message is an unsent
+draft, sits in Drafts and has that subject. It then calls `POST /me/messages/{id}/move` with
+`destinationId: "deleteditems"`, so the draft can be recovered from Deleted Items. It has no permanent delete. A
+draft that has gone is 404. Discards have their own cap of 10 an hour. The returned `id` is the message's new id in
+Deleted Items.
+
 ## Logging
 
 One line per request: tool, status and the target cut to 30 characters. Never the body, recipients or

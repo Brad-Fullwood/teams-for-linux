@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const logger = require('electron-log');
 const { TOOLS, ATTACHMENT_ROOTS, NonceStore, RateLimiter, checkShape, checkApproval, readAttachments } = require('./gate');
-const { checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, postListComment, OutlookTokenSource } = require('./senders');
+const { checkTarget, sendTeamsMessage, sendMailReply, createMailDraft, discardMailDraft, postListComment, OutlookTokenSource } = require('./senders');
 
 const DEFAULT_SECRET_PATH = path.join(os.homedir(), '.config', 'work-assistant', 'send-secret');
 const DEFAULT_PORT = 3041;
@@ -45,7 +45,7 @@ function loadSecret(secretPath) {
 }
 
 /**
- * Gated send endpoint. Sends one Teams chat message or one mail reply, or creates one mail draft, per request, and only with an
+ * Gated send endpoint. Sends one Teams chat message or one mail reply, or creates or discards one mail draft, per request, and only with an
  * approval token minted by the work-assistant bridge when the user presses Send in the panel.
  * Listens on 127.0.0.1 only. Kept apart from app/mcp so the MCP stays read-only.
  */
@@ -56,6 +56,8 @@ class SendService {
   #httpServer = null;
   #nonces = new NonceStore();
   #rate = new RateLimiter();
+  // Counted apart from sends, so a replacement draft is not left beside the old one when the send cap is reached.
+  #discardRate = new RateLimiter();
   #senders;
   #now;
   #attachmentRoots;
@@ -67,7 +69,7 @@ class SendService {
    * @param {string} [options.secretPath]
    * @param {number} [options.port]
    * @param {Buffer|string} [options.secret] - Use this secret instead of reading the file (tests)
-   * @param {object} [options.senders] - { teams(request), mail(request), draft(request), comment(request) } returning { status, id?, webLink?, error? }
+   * @param {object} [options.senders] - { teams(request), mail(request), draft(request), discard(request), comment(request) } returning { status, id?, webLink?, error? }
    * @param {() => number} [options.now] - Clock in milliseconds
    * @param {string[]} [options.attachmentRoots] - Folders mail_create_draft may attach from (tests)
    */
@@ -143,6 +145,7 @@ class SendService {
       teams: (request) => sendTeamsMessage({ chatServiceClient, getDisplayName }, request),
       mail: (request) => sendMailReply({ graphApiClient, outlookTokens }, request),
       draft: (request) => createMailDraft({ graphApiClient }, request),
+      discard: (request) => discardMailDraft({ graphApiClient }, request),
       comment: (request) => (listItemClient ? postListComment({ listItemClient, now: this.#now }, request) : { status: 501, error: 'SharePoint list client missing' }),
     };
   }
@@ -179,8 +182,10 @@ class SendService {
     const nowMs = this.#now();
     const approval = checkApproval(this.#secret, request, this.#nonces, Math.floor(nowMs / 1000), { attachmentSha256s: attachments.map((a) => a.sha256) });
     if (approval) return approval;
-    if (!this.#rate.take(nowMs)) return { status: 429, error: 'send limit reached (10 an hour)' };
+    const discarding = request.tool === 'mail_discard_draft';
+    if (!(discarding ? this.#discardRate : this.#rate).take(nowMs)) return { status: 429, error: `${discarding ? 'discard' : 'send'} limit reached (10 an hour)` };
     try {
+      if (discarding) return await this.#senders.discard({ target: request.target, body: request.body });
       if (request.tool === 'mail_create_draft') {
         const { to, cc = [], subject, body, reply_to_message_id: replyTo } = request;
         return await this.#senders.draft({ to, cc, subject, body, replyTo, attachments: attachments.map(({ name, bytes }) => ({ name, bytes })) });
