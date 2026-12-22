@@ -1,10 +1,11 @@
 const { z } = require('zod');
+const logger = require('electron-log');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { docxToText, xlsxBufferToText, fileError, MAX_DOWNLOAD_BYTES } = require('./files');
 const { pdfToolResult, pptxToText } = require('./documents');
-const { validateNext, readPage, invalidPage } = require('./discovery');
+const { validateNext, graphLink, pathParts, readPage, invalidPage } = require('./discovery');
 const { htmlToText, truncate, formatDate, isoDaysAgo, odataString, toolResult, personName, personAddress } = require('./format');
 
 const LIST_SELECT = 'id,subject,from,toRecipients,receivedDateTime,isRead,flag,bodyPreview,hasAttachments,importance,conversationId,webLink';
@@ -48,6 +49,44 @@ function mailPage(data) {
 }
 
 const structured = z.boolean().optional().describe('Return JSON with message and conversation IDs and full received timestamps');
+
+// The path without ids, addresses or query, safe to log.
+function linkShape(next) {
+  try {
+    return decodeURIComponent(new URL(next).pathname).replaceAll(/[^/()']+/g,
+      word => (/^(?:v1\.0|beta|me|users|mailFolders|messages|inbox|sentitems)$/i.test(word) ? word : '*'));
+  } catch {
+    return 'unreadable';
+  }
+}
+
+// Graph can name the folder by its resolved id and the signed-in user by account id
+// or address. Accept another name only after Graph confirms it is the same one.
+async function folderLink(graph, next, folder) {
+  try {
+    const url = graphLink(next);
+    const parts = pathParts(url.pathname);
+    const owner = parts[2] === 'users' ? parts.splice(2, 2, 'me')[1] : undefined;
+    const named = parts[4];
+    if (JSON.stringify(parts) !== JSON.stringify(['', 'v1.0', 'me', 'mailFolders', named, 'messages'])) throw new Error('Invalid mail link');
+    const lookup = async (endpoint) => {
+      const found = await graph.makeRequest(endpoint, { method: 'GET', sensitive: true });
+      if (!found?.success || !found.data?.id) throw new Error('Unconfirmed mail link');
+      return found.data;
+    };
+    if (owner !== undefined) {
+      const user = await lookup('/me?$select=id,userPrincipalName');
+      if (![user.id, user.userPrincipalName].some(name => name?.toLowerCase() === owner.toLowerCase())) throw new Error('Another mailbox');
+    }
+    // Well-known folder names ignore case. Folder ids do not.
+    const sameName = named === folder || (/^[a-z]+$/i.test(folder) && named.toLowerCase() === folder.toLowerCase());
+    if (!sameName && (await lookup('/me/mailFolders/' + encodeURIComponent(folder) + '?$select=id')).id !== named) throw new Error('Another folder');
+    return url.href;
+  } catch (error) {
+    logger.warn('[MCP] Refused mail page link', { shape: linkShape(next) });
+    throw error;
+  }
+}
 
 // Graph can put the search state inside $skiptoken. Check the parts it echoes
 // without rewriting the service URL or reapplying the client-side date bounds.
@@ -131,7 +170,7 @@ function registerMailTools(server, graph) {
         if (!Array.isArray(data.value) || data.value.length > limit) throw new Error('Invalid mail page');
         const next = data['@odata.nextLink'];
         if (next == null) return null;
-        return validateNext(next, '/me/mailFolders/' + encodeURIComponent(folder) + '/messages');
+        return folderLink(graph, next, folder);
       });
     return toolResult(result, mailPage);
   });

@@ -317,6 +317,71 @@ describe('Outlook backlog paging', () => {
     assert.equal((await fresh({ ...graph })({ ...scope, cursor })).isError, true);
     assert.equal(reads, 1);
   });
+  const me = '00000000-0000-4000-8000-000000000001';
+  const inboxId = 'AAMkSampleInbox_-Id=';
+  // The first page carries a link with the given path. Lookups answer for the signed-in user.
+  function linked(pathname, { lookup = true } = {}) {
+    const calls = [];
+    const url = 'https://graph.microsoft.com' + pathname + '?$skiptoken=private-50';
+    const graph = {
+      getMailFolderMessages: async () => ({ success: true, data: { value: [msg('1', '2026-12-15T12:01:45Z')], '@odata.nextLink': url } }),
+      makeRequest: async (target, options) => {
+        calls.push([target, options]);
+        if (target === url) return { success: true, data: { value: [msg('2', '2026-12-14T12:01:45Z')] } };
+        if (!lookup) return { success: false, status: 403 };
+        if (target.startsWith('/me?')) return { success: true, data: { id: me, userPrincipalName: 'alice@example.com' } };
+        if (target.startsWith('/me/mailFolders/inbox?')) return { success: true, data: { id: inboxId } };
+        return { success: false, status: 404 };
+      },
+    };
+    return { graph, calls, url };
+  }
+  it('follows a link that names the same folder of the signed-in user in another Graph form', async () => {
+    const id = encodeURIComponent(inboxId);
+    for (const [pathname, folder = 'inbox'] of [
+      ["/v1.0/me/mailFolders('inbox')/messages"], ['/v1.0/me/mailFolders(%27inbox%27)/messages'], ["/v1.0/me/mailFolders('Inbox')/messages"],
+      [`/v1.0/me/mailFolders/${id}/messages`], [`/v1.0/me/mailFolders('${inboxId}')/messages`],
+      [`/v1.0/me/mailFolders/${inboxId}/messages`, inboxId], [`/v1.0/me/mailFolders('${id}')/messages`, inboxId],
+      [`/v1.0/users('${me}')/mailFolders('inbox')/messages`], [`/v1.0/users/${me}/mailFolders/inbox/messages`],
+      ["/v1.0/users('Alice%40example.com')/mailFolders('inbox')/messages"],
+    ]) {
+      const { graph, calls, url } = linked(pathname);
+      const first = await fresh(graph)({ ...scope, folder });
+      assert.notEqual(first.isError, true, pathname);
+      assert.doesNotMatch(first.content[0].text, /skiptoken|private-|graph\.microsoft/);
+      const { nextCursor } = JSON.parse(first.content[0].text);
+      const last = JSON.parse((await fresh(graph)({ ...scope, folder, cursor: nextCursor })).content[0].text);
+      assert.deepEqual([last.more, last.messages.map(m => m.id)], [false, ['2']]);
+      assert.equal(calls.at(-1)[0], url);
+      assert.ok(calls.every(([, options]) => options.method === 'GET' && options.sensitive));
+    }
+  });
+  it('refuses a link to another mailbox, another folder or another resource', async () => {
+    const other = '00000000-0000-4000-8000-000000000002';
+    for (const pathname of [
+      `/v1.0/users('${other}')/mailFolders('inbox')/messages`, `/v1.0/users/${other}/mailFolders/inbox/messages`,
+      "/v1.0/users('bob@example.com')/mailFolders('inbox')/messages", '/v1.0/users/me/mailFolders/inbox/messages',
+      "/v1.0/me/mailFolders('drafts')/messages", '/v1.0/me/mailFolders/AAMkOtherFolder/messages',
+      `/v1.0/users('${me}')/mailFolders('drafts')/messages`, `/v1.0/me/mailFolders/${inboxId.toLowerCase()}/messages`,
+      "/v1.0/me/mailFolders('inbox')/childFolders", "/v1.0/me/mailFolders('inbox')/messages/1", '/v1.0/me/messages',
+      "/beta/me/mailFolders('inbox')/messages", "/v1.0/groups('inbox')/mailFolders('inbox')/messages",
+      '/v1.0/me/mailFolders/inbox%2Fmessages', "/v1.0/me/mailFolders('%E0')/messages",
+    ]) {
+      const { graph, calls, url } = linked(pathname);
+      const reply = await fresh(graph)(scope);
+      assert.equal(reply.isError, true, pathname);
+      assert.doesNotMatch(reply.content[0].text, /skiptoken|private-/);
+      assert.ok(calls.every(([target]) => target !== url));
+    }
+    for (const pathname of [`/v1.0/users('${me}')/mailFolders('inbox')/messages`, `/v1.0/me/mailFolders('${inboxId}')/messages`]) {
+      assert.equal((await fresh(linked(pathname, { lookup: false }).graph)(scope)).isError, true, 'unconfirmed ' + pathname);
+    }
+    for (const bad of ["http://graph.microsoft.com/v1.0/me/mailFolders('inbox')/messages", "https://u:p@graph.microsoft.com/v1.0/me/mailFolders('inbox')/messages",
+      "https://graph.microsoft.com/v1.0/me/mailFolders('inbox')/messages#x", "https://example.org/v1.0/me/mailFolders('inbox')/messages"]) {
+      const graph = { getMailFolderMessages: async () => ({ success: true, data: { value: [], '@odata.nextLink': bad } }) };
+      assert.equal((await fresh(graph)(scope)).isError, true, bad);
+    }
+  });
   it('cannot promote malformed, misdirected or repeated pages to a complete mailbox', async () => {
     for (const data of [null, {}, { value: [], truncated: true }, { value: [], isError: true }, { value: [], ok: false },
       { value: [], '@odata.nextLink': next(50).replace('inbox', 'drafts') },

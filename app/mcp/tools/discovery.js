@@ -26,7 +26,7 @@ async function readPage(client, scope, cursor, fetchPage, continuation, { single
   if (!data || data.error || data.isError || data.ok === false || data.partial || data.truncated) return invalidPage();
   let url;
   try {
-    url = continuation(data);
+    url = await continuation(data);
   } catch {
     return invalidPage();
   }
@@ -53,12 +53,27 @@ const enc = (s) => encodeURIComponent(s).replaceAll("'", '%27');
 const result = (data, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] });
 const failure = (r) => r.status === 403 ? 'Access denied (HTTP 403)' : r.status === 401 ? 'Authentication required (HTTP 401)' : `Request failed${r.status ? ` (HTTP ${r.status})` : ''}`;
 
-function validateNext(next, base) {
+// Graph writes one resource as sites/a%2Cb, sites/a,b or sites('a,b'). Decode each
+// segment on its own so an encoded slash cannot turn into a path separator.
+function pathParts(pathname) {
+  return pathname.split('/').flatMap(segment => {
+    const text = decodeURIComponent(segment);
+    const keyed = /^(\w+)\('(.*)'\)$/s.exec(text);
+    return keyed ? [keyed[1], keyed[2].replaceAll("''", "'")] : [text];
+  });
+}
+
+function graphLink(next) {
   const url = new URL(next);
-  const expected = new URL(base, 'https://graph.microsoft.com/v1.0/');
+  if (url.origin !== 'https://graph.microsoft.com' || url.username || url.password || url.hash) throw new Error('Invalid pagination URL');
+  return url;
+}
+
+function validateNext(next, base) {
+  const url = graphLink(next);
   // Relative Graph paths are relative to the version, not to the hostname.
-  const pathname = base.startsWith('/') ? `/v1.0${base.split('?')[0]}` : expected.pathname;
-  if (url.origin !== 'https://graph.microsoft.com' || url.username || url.password || url.hash || url.pathname !== pathname) throw new Error('Invalid pagination URL');
+  const expected = new URL(`/v1.0${base.split('?')[0]}`, url.origin);
+  if (JSON.stringify(pathParts(url.pathname)) !== JSON.stringify(pathParts(expected.pathname))) throw new Error('Invalid pagination URL');
   return url.href;
 }
 
@@ -171,4 +186,4 @@ function registerDiscoveryTools(server, graph) {
     return result({ items, complete: !next && !state.errors.length, cursor: next, searchedLibraries: state.libraries.size, errors: state.errors, scope: siteId ? 'all site libraries' : folderUrl ? 'folder hierarchy' : 'accessible indexed files; follow project sites to verify coverage' });
   });
 }
-module.exports = { registerDiscoveryTools, validateNext, readPage, invalidPage };
+module.exports = { registerDiscoveryTools, validateNext, graphLink, pathParts, readPage, invalidPage };

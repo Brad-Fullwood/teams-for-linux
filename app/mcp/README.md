@@ -93,6 +93,8 @@ checks the image MIME type, and limits the response to 25 MB. It never exposes t
 2. While `more` is true, pass the returned `nextCursor` as `cursor` on the same tool with the same filters, limit and folder or chat. Each Teams page covers one full service page. Filters can leave that page empty even when another page follows. Messages within a chat page are oldest first. Each subsequent page contains older messages.
 3. Stop on `more: false` and `nextCursor: null`. An error or missing cursor leaves the read incomplete. Restart the read if the client restarts or the cursor expires after 30 minutes.
 
+The next-page link must name the same folder of the signed-in user. Graph can write it as `mailFolders/inbox`, `mailFolders('inbox')`, a resolved folder id or `users('<id>')`; the last two are confirmed with a read of `/me` or the folder. A refused link is logged by its path shape only.
+
 The connector keeps service links in memory. The structured cursor contains neither the link nor the mail or chat content. Existing text output and non-paged chat reads keep their previous behaviour.
 
 ## Richer chat message rendering

@@ -60,3 +60,18 @@ test('site cursors cannot silently change the requested project search', async (
   assert.equal(r.isError, true);
   assert.equal(h.calls.length, 0);
 });
+
+test('library pages accept the site id with plain commas or as a quoted key, and no other site', async () => {
+  const siteId = 'tenant.sharepoint.com,11111111-0000-4000-8000-000000000001,22222222-0000-4000-8000-000000000002';
+  for (const name of [`sites/${siteId}`, `sites/${encodeURIComponent(siteId)}`, `sites('${siteId}')`]) {
+    const next = `https://graph.microsoft.com/v1.0/${name}/drives?$skiptoken=1`;
+    const h = harness([ok([{ id: 'd1' }], next), ok([{ id: 'd2' }])]);
+    const first = data(await h.handlers.files_list_libraries({ siteId, limit: 1 }));
+    assert.equal(first.cursor, next);
+    assert.equal(data(await h.handlers.files_list_libraries({ siteId, limit: 1, cursor: first.cursor })).complete, true);
+  }
+  for (const name of [`sites/${siteId.replace('1111', '3333')}`, `sites/${siteId}/sites`, `sites/${siteId.replace(',', '/')}`]) {
+    const h = harness([ok([], `https://graph.microsoft.com/v1.0/${name}/drives?$skiptoken=1`)]);
+    assert.equal((await h.handlers.files_list_libraries({ siteId, limit: 1 })).isError, true);
+  }
+});
