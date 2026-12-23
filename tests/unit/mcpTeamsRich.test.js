@@ -332,6 +332,16 @@ describe('Read-only source references', () => {
     }
   });
 
+  it('gives a meeting nobody has written in no last message', async () => {
+    const { registerTeamsTools } = require('../../app/mcp/tools/teams');
+    const conversations = [{ id: '19:quiet@thread.v2', threadProperties: { threadType: 'meeting', topic: 'Handover' }, lastMessage: {} }];
+    const handlers = {};
+    registerTeamsTools({ registerTool: (name, schema, h) => { handlers[name] = h; } },
+      { getConversations: async () => ({ success: true, data: { conversations } }) }, null);
+    const raw = await handlers.teams_list_chats({ kinds: ['meeting'], limit: 20, structured: true });
+    assert.equal(JSON.parse(raw.content[0].text).chats[0].last, null);
+  });
+
   it('can fetch only the recording pinned to the message without substituting a different meeting', async () => {
     const looked = [];
     const transcripts = {

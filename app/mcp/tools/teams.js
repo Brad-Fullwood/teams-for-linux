@@ -493,7 +493,8 @@ function registerTeamsTools(server, chat, graph, transcripts) {
       if (asJson) return JSON.stringify({
         ...(paging ? { more: Boolean(data.nextCursor), nextCursor: data.nextCursor } : {}),
         chats: selected.map(c => ({ chatId: c.id, kind: kindOf(c), chat: chatLabel(c),
-          last: c.lastMessage ? messageRow(c.lastMessage, c.id, 1300) : null })),
+          // A meeting nobody has written in has a lastMessage without an id.
+          last: c.lastMessage?.id ? messageRow(c.lastMessage, c.id, 1300) : null })),
       });
       const lines = selected.map(renderConversation);
       const older = data?._metadata?.backwardLink;
