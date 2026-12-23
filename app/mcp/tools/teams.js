@@ -670,7 +670,7 @@ function registerTeamsTools(server, chat, graph, transcripts) {
         files ? `  attachments: ${files}` : null,
       ].filter(Boolean).join('\n'));
       const where = `${scan.chatsDone} of ${conversations.length} conversations`;
-      lines.push(`(${all.length} hit(s) in ${scanned} messages scanned over ${sinceDays} days, ${where}; showing ${Math.min(all.length, maxHits)})`);
+      lines.push(`(${all.length} hit(s) in ${scanned} messages scanned over ${sinceDays} days, ${where}; showing ${Math.min(all.length, maxHits)}${scan.failed ? `; ${scan.failed} could not be read` : ''})`);
       if (scan.next) lines.push(`Stopped after ${budgetSeconds} s. resume: ${encodeResume(scan.next)}`);
       return lines.join('\n');
     });

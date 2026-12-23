@@ -332,6 +332,12 @@ describe('Read-only source references', () => {
     }
   });
 
+  it('says in the plain text of a search how many conversations could not be read', async () => {
+    const raw = await register().teams_search_messages({ query: 'north', kinds: ['meeting'], sinceDays: 1000,
+      chatLimit: 10, maxHits: 10, budgetSeconds: 10 });
+    assert.match(raw.content[0].text, /2 of 2 conversations; showing 1; 1 could not be read\)$/);
+  });
+
   it('gives a meeting nobody has written in no last message', async () => {
     const { registerTeamsTools } = require('../../app/mcp/tools/teams');
     const conversations = [{ id: '19:quiet@thread.v2', threadProperties: { threadType: 'meeting', topic: 'Handover' }, lastMessage: {} }];
